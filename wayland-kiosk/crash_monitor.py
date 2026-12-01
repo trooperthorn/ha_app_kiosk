@@ -1,6 +1,7 @@
 """Observe browser crash events without attaching a privileged debugger."""
 import asyncio
 import logging
+import os
 import re
 from collections import deque
 from pathlib import Path
@@ -9,7 +10,7 @@ from urllib.parse import urlsplit
 from aiohttp import ClientSession, ClientTimeout, WSMsgType
 
 CENSUS_INTERVAL = 60
-CRASH_DUMP_DIR = Path('/data/chromium-profile/Crash Reports')
+CRASH_DUMP_DIR = Path(os.environ.get('KIOSK_DATA_DIR') or '/data') / 'chromium-profile/Crash Reports'
 CONSOLE_HISTORY = 8
 CONSOLE_TEXT_LIMIT = 200
 _URL_QUERY = re.compile(r'(https?://[^\s?#"\']*)[?#][^\s"\']*')

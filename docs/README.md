@@ -15,6 +15,10 @@
   `wayland-kiosk/CHANGELOG.MD` for the full dated release history; this file
   covers the decisions still relevant to reading the current code.
 
+Running the kiosk on a separate Raspberry Pi OS or Debian machine as a
+systemd service, instead of as an app on the Home Assistant server, is
+documented in `pi/README.md`.
+
 User-facing configuration documentation (what Supervisor renders in the app
 store) lives in `wayland-kiosk/DOCS.md`, not here.
 

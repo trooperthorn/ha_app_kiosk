@@ -55,7 +55,8 @@ def resolve_timezone(options, environ, etc=Path('/etc'), zones=Path('/usr/share/
 
 if __name__ == '__main__':
     try:
-        with open('/data/options.json', encoding='utf-8') as source:
+        from security_config import OPTIONS_FILE
+        with open(OPTIONS_FILE, encoding='utf-8') as source:
             options = json.load(source)
         print(resolve_timezone(options, os.environ))
     except (OSError, ValueError) as error:

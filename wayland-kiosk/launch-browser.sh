@@ -33,7 +33,7 @@ chromium_args=(
     --disable-session-crashed-bubble
     --disable-pinch
     --hide-crash-restore-bubble
-    --user-data-dir=/data/chromium-profile
+    "--user-data-dir=${KIOSK_DATA_DIR:-/data}/chromium-profile"
 )
 
 if [ "${KIOSK_AUDIO_ENABLED:-true}" != "true" ]; then
