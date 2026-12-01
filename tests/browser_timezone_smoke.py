@@ -13,7 +13,8 @@ Path('/data').mkdir(exist_ok=True)
 Path('/data/options.json').write_text(json.dumps({'time_zone': 'America/Chicago'}))
 subprocess.run(['python3', '/app/prepare_runtime.py'], check=True)
 startup = Path('/run.sh').read_text()
-block = startup[startup.index('KIOSK_TZ='):startup.index('# Seat management')]
+# The block starts at the path variables the time zone step depends on.
+block = startup[startup.index('APP_DIR='):startup.index('# Seat management')]
 with tempfile.TemporaryDirectory() as temp:
     probe = Path(temp) / 'startup.sh'
     probe.write_text(block + '\nprintf "RESOLVED=%s\\n" "$TZ"\n')
