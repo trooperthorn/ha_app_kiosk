@@ -29,6 +29,8 @@ jobs:
         run: |
           bash -n wayland-kiosk/run.sh
           bash -n wayland-kiosk/launch-browser.sh
+          bash -n pi/install.sh
+          bash -n pi/bashio
       - name: Validate YAML
         run: |
           pip install pyyaml

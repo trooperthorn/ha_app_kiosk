@@ -1,0 +1,29 @@
+{
+  "ha_url": "http://homeassistant.local:8123",
+  "ha_dashboard": "lovelace",
+  "allow_http": true,
+  "allow_self_signed": false,
+  "self_signed_certificate": "",
+  "auth_method": "none",
+  "ha_username": "",
+  "ha_password": "",
+  "login_delay": 10,
+  "lock_navigation": true,
+  "allowed_origins": [],
+  "return_to_dashboard": 0,
+  "browser_refresh": 12000,
+  "dark_mode": true,
+  "audio_enabled": true,
+  "rotate_display": "normal",
+  "screen_timeout": 0,
+  "time_zone": "",
+  "gpu_devices": [
+    "/dev/dri/card0",
+    "/dev/dri/card1",
+    "/dev/dri/renderD128"
+  ],
+  "legacy_drm_commit": false,
+  "debug_logging": false,
+  "control_api_enabled": false,
+  "api_token": ""
+}

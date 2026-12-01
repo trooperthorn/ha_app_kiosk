@@ -1,0 +1,42 @@
+[Unit]
+Description=Home Assistant Wayland kiosk (Cage and Chromium)
+Documentation=https://github.com/trooperthorn/ha_app_kiosk
+Wants=network-online.target
+After=network-online.target systemd-user-sessions.service getty@tty1.service
+# The text login on tty1 would otherwise receive the same keystrokes as the
+# kiosk from any attached keyboard.
+Conflicts=getty@tty1.service
+
+[Service]
+# run.sh starts as root for the same reasons it does in the container: it
+# writes Chromium's managed policy, starts seatd, and reads the root-only
+# options file. prepare_runtime.py then drops Cage and Chromium to the
+# unprivileged "kiosk" user.
+ExecStart=/opt/ha-kiosk/app/run.sh
+Restart=always
+RestartSec=10
+LimitNOFILE=65536
+
+# /opt/ha-kiosk/bin holds the bashio stand-in that run.sh's shebang resolves.
+Environment=PATH=/opt/ha-kiosk/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=KIOSK_PLATFORM=pi
+Environment=KIOSK_APP_DIR=/opt/ha-kiosk/app
+Environment=KIOSK_DATA_DIR=/var/lib/ha-kiosk
+Environment=KIOSK_OPTIONS_FILE=/etc/ha-kiosk/options.json
+Environment=KIOSK_CAGE_BIN=/usr/bin/cage
+Environment=KIOSK_CHROMIUM_BIN=/usr/bin/chromium
+Environment=KIOSK_EXTRA_GROUPS=audio
+
+# A new /tmp on every start, as a container gets. Without it a restart would
+# find the previous instance's Wayland socket in /tmp/xdg and start the
+# control API before the new compositor exists.
+PrivateTmp=yes
+ProtectHome=yes
+# /usr, /boot and /etc are read-only to the service except the paths below:
+# the options file is chmod-ed to 0600 on start and the Chromium policy is
+# rewritten on start. install.sh creates all four directories.
+ProtectSystem=full
+ReadWritePaths=/etc/ha-kiosk /etc/chromium /etc/chromium-browser /etc/opt/chrome
+
+[Install]
+WantedBy=multi-user.target

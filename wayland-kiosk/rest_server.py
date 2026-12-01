@@ -173,9 +173,20 @@ def container_memory() -> tuple:
     cgroup v2 first, then v1. An "unlimited" v1 limit is a sentinel near the
     word size rather than a real number, so it is reported as no limit.
     """
-    used = _read_int("/sys/fs/cgroup/memory.current")
+    # In a container the cgroup namespace makes this "/"; under systemd it is
+    # the service's own cgroup, e.g. /system.slice/ha-kiosk.service.
+    group = "/"
+    try:
+        with open("/proc/self/cgroup", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("0::"):
+                    group = line.strip()[3:] or "/"
+    except OSError:
+        pass
+    base = "/sys/fs/cgroup" + group.rstrip("/")
+    used = _read_int(base + "/memory.current")
     if used is not None:
-        limit = _read_int("/sys/fs/cgroup/memory.max")  # "max" -> None
+        limit = _read_int(base + "/memory.max")  # "max" -> None
         return used, limit
     used = _read_int("/sys/fs/cgroup/memory/memory.usage_in_bytes")
     limit = _read_int("/sys/fs/cgroup/memory/memory.limit_in_bytes")
@@ -741,9 +752,12 @@ async def main():
         runner = web.AppRunner(app)
         await runner.setup()
         # Bridge-only container; no published ports. Core uses the app DNS name.
-        site = web.TCPSite(runner, '0.0.0.0', 8034, reuse_address=True)  # nosec B104
+        # On a standalone host this address is on the LAN; KIOSK_API_BIND can
+        # narrow it to one interface address. See pi/README.md.
+        bind = os.environ.get('KIOSK_API_BIND') or '0.0.0.0'  # nosec B104
+        site = web.TCPSite(runner, bind, 8034, reuse_address=True)
         await site.start()
-        logging.info('Authenticated control API available on the internal app network, port 8034.')
+        logging.info('Authenticated control API listening on %s port 8034.', bind)
     else:
         logging.info('Control API disabled; browser watchdog remains active.')
 

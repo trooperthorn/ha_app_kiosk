@@ -1,12 +1,20 @@
 #!/usr/bin/env bashio
 
+# Paths default to the Home Assistant OS container layout. The Raspberry Pi
+# OS service (pi/ha-kiosk.service) sets these to host locations and sets
+# KIOSK_PLATFORM=pi; see pi/README.md.
+APP_DIR="${KIOSK_APP_DIR:-/app}"
+DATA_DIR="${KIOSK_DATA_DIR:-/data}"
+KIOSK_PLATFORM="${KIOSK_PLATFORM:-haos}"
+export KIOSK_APP_DIR="$APP_DIR" KIOSK_DATA_DIR="$DATA_DIR" KIOSK_PLATFORM
+
 # Fail before starting services when security settings or trust are invalid.
-python3 /app/prepare_runtime.py
+python3 "$APP_DIR/prepare_runtime.py"
 unset SUPERVISOR_TOKEN HASSIO_TOKEN
 
 # Resolve before starting either the API or Chromium. An explicit option wins
 # over Supervisor's environment; do not replace a mounted /etc/localtime.
-KIOSK_TZ=$(python3 /app/resolve_timezone.py)
+KIOSK_TZ=$(python3 "$APP_DIR/resolve_timezone.py")
 if [ -n "$KIOSK_TZ" ]; then
     export TZ="$KIOSK_TZ"
     bashio::log.info "Time zone resolved as ${KIOSK_TZ}; exported as TZ for Chromium."
@@ -83,6 +91,13 @@ export SEATD_SOCK=/run/seatd.sock
 export LIBSEAT_BACKEND=seatd
 export SEATD_VTBOUND=0  # Tells seatd not to look for a physical TTY/VT
 
+# A restarted systemd service keeps /run, so a socket left by the previous
+# instance would be mistaken for a live daemon. The container's /run is new
+# on every start, so this only matters on a standalone host.
+if [ "$KIOSK_PLATFORM" != "haos" ]; then
+    rm -f "$SEATD_SOCK"
+fi
+
 seatd -g kiosk &
 
 for i in $(seq 1 10); do
@@ -104,7 +119,7 @@ export WLR_BACKENDS=drm
 
 # Options are read from Supervisor's validated /data/options.json; see
 # docs/design.md.
-OPTIONS_FILE="/data/options.json"
+OPTIONS_FILE="${KIOSK_OPTIONS_FILE:-$DATA_DIR/options.json}"
 
 read_option() {
     local key="$1"
@@ -135,7 +150,7 @@ else
     bashio::log.warning "${OPTIONS_FILE} is missing or invalid; documented defaults will be used."
 fi
 
-URL=$(python3 -c 'import sys; sys.path.insert(0,"/app"); from security_config import effective_ha_url,load_options; print(effective_ha_url(load_options()))')
+URL=$(python3 -c 'import os,sys; sys.path.insert(0,os.environ["KIOSK_APP_DIR"]); from security_config import effective_ha_url,load_options; print(effective_ha_url(load_options()))')
 HA_DASHBOARD=$(read_option 'ha_dashboard' 'lovelace')
 BROWSER_REFRESH=$(read_option 'browser_refresh' '12000')
 ROTATION_CONFIG=$(read_option 'rotate_display' 'right')
@@ -174,7 +189,7 @@ fi
 
 # Report runtime addresses for the exact-host trusted-user mapping.
 # No Supervisor API privilege or control API token is needed.
-if network_info=$(python3 /app/network_info.py); then
+if network_info=$(python3 "$APP_DIR/network_info.py"); then
     while IFS= read -r line; do
         bashio::log.info "$line"
     done <<< "$network_info"
@@ -184,15 +199,16 @@ fi
 
 # Policies apply even when navigation lockdown is off. A write failure
 # stops startup rather than launching an unrestricted browser.
-python3 /app/browser_policy.py "$URL"
+python3 "$APP_DIR/browser_policy.py" "$URL"
 
 # Report the effective lockdown state so a blocked iframe can be diagnosed
 # from the log alone; see docs/operations.md.
 ALLOWED_ORIGINS=$(python3 - "$URL" <<'PYEOF'
+import os
 import sys
 from urllib.parse import urlsplit
 
-sys.path.insert(0, "/app")
+sys.path.insert(0, os.environ["KIOSK_APP_DIR"])
 from security_config import load_options, normalize_allowed_origins
 
 options = load_options()
@@ -264,12 +280,29 @@ ROTATION_DEGREES=$(rotation_to_transform "$ROTATION_CONFIG")
 bashio::log.info "Rotation config '$ROTATION_CONFIG' -> output transform $ROTATION_DEGREES"
 export CAGE_TOUCH_OUTPUT="$ACTIVE_OUTPUT"
 
+# The distribution's Cage does not carry the CAGE_TOUCH_OUTPUT patch, but a
+# standalone host owns its udev database, so the WL_OUTPUT property the patch
+# works around can be set directly. The rule lives in /run and is rewritten
+# on every start, so it always names the connector discovered above.
+if [ "$KIOSK_PLATFORM" != "haos" ] && command -v udevadm >/dev/null 2>&1; then
+    if mkdir -p /run/udev/rules.d \
+        && printf 'ACTION!="remove", SUBSYSTEM=="input", ENV{ID_INPUT_TOUCHSCREEN}=="1", ENV{WL_OUTPUT}="%s"\n' \
+            "$ACTIVE_OUTPUT" > /run/udev/rules.d/99-ha-kiosk-touch.rules \
+        && udevadm control --reload \
+        && udevadm trigger --subsystem-match=input --action=change \
+        && udevadm settle --timeout=5; then
+        bashio::log.info "Touchscreens assigned to output ${ACTIVE_OUTPUT} through udev (WL_OUTPUT)."
+    else
+        bashio::log.warning "Could not apply the touch-to-output udev rule; touch may not follow display rotation."
+    fi
+fi
+
 # Wait for Home Assistant to serve HTTP before launching the browser
 # (boot ordering); see docs/design.md.
 ha_wait=0
 curl_args=(-s --max-time 3 -o /dev/null --proto '=http,https')
-if [ -f /data/browser-home/local-trust.pem ]; then
-    curl_args+=(--cacert /data/browser-home/local-trust.pem)
+if [ -f "$DATA_DIR/browser-home/local-trust.pem" ]; then
+    curl_args+=(--cacert "$DATA_DIR/browser-home/local-trust.pem")
 fi
 until curl "${curl_args[@]}" "$URL"; do
     ha_wait=$((ha_wait + 5))
@@ -327,7 +360,7 @@ export KIOSK_OUTPUT="$ACTIVE_OUTPUT"
         exit 0
     }
     export WAYLAND_DISPLAY="$wl_display"
-    exec python3 /app/rest_server.py
+    exec python3 "$APP_DIR/rest_server.py"
 ) &
 
 # Periodic browser refresh. Zero disables it; positive values are seconds.
@@ -357,7 +390,10 @@ fi
 # docs/design.md and docs/decisions.md.
 # Launch the real chromium binary directly, bypassing the launcher wrapper
 # and its broken BusyBox stat check; see docs/operations.md.
-CHROMIUM_BIN="/usr/lib/chromium/chromium"
+# A standalone host may name its own launcher in KIOSK_CHROMIUM_BIN; Debian's
+# /usr/bin/chromium wrapper is wanted there because it applies the flags in
+# /etc/chromium.d.
+CHROMIUM_BIN="${KIOSK_CHROMIUM_BIN:-/usr/lib/chromium/chromium}"
 if [ ! -x "$CHROMIUM_BIN" ]; then
     bashio::log.warning "${CHROMIUM_BIN} not found -- falling back to the chromium-browser wrapper (expect the BusyBox stat log spam this was meant to avoid)."
     CHROMIUM_BIN="chromium-browser"
@@ -376,4 +412,4 @@ cage_args=(-s)
 if [ "$(read_option 'debug_logging' 'false')" = "true" ]; then
     cage_args+=(-D)
 fi
-exec python3 /app/prepare_runtime.py launch /usr/bin/dbus-run-session -- /usr/local/bin/cage "${cage_args[@]}" -- /app/launch-browser.sh
+exec python3 "$APP_DIR/prepare_runtime.py" launch /usr/bin/dbus-run-session -- "${KIOSK_CAGE_BIN:-/usr/local/bin/cage}" "${cage_args[@]}" -- "$APP_DIR/launch-browser.sh"

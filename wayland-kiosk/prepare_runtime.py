@@ -1,5 +1,6 @@
 """Root-only setup, then launch the desktop with a restricted environment."""
 
+import grp
 import os
 import json
 import shutil
@@ -9,15 +10,20 @@ import ssl
 import subprocess
 import sys
 
-from security_config import load_options, validate_options
+from security_config import DATA_DIR, OPTIONS_FILE, load_options, validate_options
 
-HOME = Path('/data/browser-home')
-PROFILE = Path('/data/chromium-profile')
+HOME = DATA_DIR / 'browser-home'
+PROFILE = DATA_DIR / 'chromium-profile'
+
+
+def kiosk_environment():
+    """KIOSK_* variables carry the path overrides every helper must share."""
+    return {k: v for k, v in os.environ.items() if k.startswith('KIOSK_')}
 
 
 def prepare():
     options = validate_options(load_options())
-    Path('/data/options.json').chmod(0o600)
+    OPTIONS_FILE.chmod(0o600)
     user = pwd.getpwnam('kiosk')
     for path in (HOME, PROFILE, Path('/tmp/xdg')):
         path.mkdir(parents=True, exist_ok=True)
@@ -33,10 +39,10 @@ def prepare():
 
     # Configure trust as the browser user, not as root over writable paths.
     result = subprocess.run(
-        [sys.executable, '/app/prepare_runtime.py', 'trust'],
+        [sys.executable, str(Path(__file__).resolve()), 'trust'],
         user=user.pw_uid, group=user.pw_gid, extra_groups=[],
         input=options.get('self_signed_certificate', '') if options.get('allow_self_signed', False) else '',
-        text=True, check=True, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': str(HOME), 'PYTHONDONTWRITEBYTECODE': '1'},
+        text=True, check=True, env={**kiosk_environment(), 'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': str(HOME), 'PYTHONDONTWRITEBYTECODE': '1'},
     )
     return result.returncode
 
@@ -83,6 +89,13 @@ def launch(command):
     for path in options.get('gpu_devices', ['/dev/dri/card0', '/dev/dri/renderD128']):
         if path.startswith('/dev/dri/') and Path(path).exists():
             groups.add(Path(path).stat().st_gid)
+    # A standalone host has no Supervisor audio socket; Chromium opens ALSA
+    # directly and needs the device group named here (pi/ha-kiosk.service).
+    for name in filter(None, os.environ.get('KIOSK_EXTRA_GROUPS', '').split(',')):
+        try:
+            groups.add(grp.getgrnam(name.strip()).gr_gid)
+        except KeyError:
+            print(f'KIOSK_EXTRA_GROUPS names unknown group {name!r}; ignored.', file=sys.stderr)
     env = {k: v for k, v in os.environ.items() if k.startswith('KIOSK_') or k in {
         'PATH', 'TZ', 'XDG_RUNTIME_DIR', 'LIBSEAT_BACKEND', 'SEATD_SOCK',
         'SEATD_VTBOUND', 'WLR_BACKENDS', 'WLR_DRM_NO_ATOMIC', 'CAGE_TOUCH_OUTPUT', 'CHROME_DESKTOP',

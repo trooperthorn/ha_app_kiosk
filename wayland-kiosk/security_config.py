@@ -1,12 +1,24 @@
 """Shared security configuration; invalid settings fail closed."""
 
 import json
+import os
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
+# Locations default to the Home Assistant OS container layout. A standalone
+# host (the Raspberry Pi OS systemd service in pi/) overrides them through
+# the environment; see pi/README.md.
+DATA_DIR = Path(os.environ.get('KIOSK_DATA_DIR') or '/data')
+OPTIONS_FILE = Path(os.environ.get('KIOSK_OPTIONS_FILE') or DATA_DIR / 'options.json')
 
-def load_options(path='/data/options.json'):
-    options = json.loads(Path(path).read_text(encoding='utf-8'))
+
+def standalone():
+    """True when running outside Supervisor, where no app network exists."""
+    return os.environ.get('KIOSK_PLATFORM', 'haos') != 'haos'
+
+
+def load_options(path=None):
+    options = json.loads(Path(path or OPTIONS_FILE).read_text(encoding='utf-8'))
     if not isinstance(options, dict):
         raise ValueError('App options must be an object')
     return options
@@ -31,6 +43,13 @@ def validate_url(url, allow_http=True):
 
 
 def effective_ha_url(options):
+    if standalone():
+        # The Supervisor hostname "homeassistant" does not resolve here, so
+        # there is no safe default, and loopback really is this host.
+        url = options.get('ha_url')
+        if not url:
+            raise ValueError('Set ha_url to the address of the Home Assistant server')
+        return validate_url(url, options.get('allow_http', True))
     url = options.get('ha_url', 'http://homeassistant:8123')
     validate_url(url, options.get('allow_http', True))
     parts = urlsplit(url)
