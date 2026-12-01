@@ -23,11 +23,11 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           languages: python
           build-mode: none
-      - uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           category: "/language:python"
 
@@ -62,7 +62,7 @@ jobs:
         run: docker build --tag local/app-kiosk:${{ github.sha }} wayland-kiosk
       - name: Install Grype and retain all findings (including unfixed)
         id: inventory
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: local/app-kiosk:${{ github.sha }}
           fail-build: false
@@ -77,7 +77,7 @@ jobs:
           path: ${{ steps.inventory.outputs.json }}
       # Block every fixable High/Critical finding, without ID-only exceptions.
       - name: Scan installed OS packages
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: local/app-kiosk:${{ github.sha }}
           fail-build: true
