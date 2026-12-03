@@ -266,3 +266,26 @@ supported way to write another user's frontend settings. Chosen:
 colors alone. The limit is documented rather than worked around: a Home
 Assistant user whose profile pins a light theme stays light, because that is
 an explicit choice the frontend honors over the browser's preference.
+
+## No capability added for the Supervisor 2026.12 reduced default set (2026-12-03)
+
+Supervisor 2026.12 removes `NET_RAW`, `MKNOD`, `AUDIT_WRITE` and `SETFCAP`
+from the default capability set of app containers on new installations,
+and on all installations no later than 2027.05 (developer blog, "Apps will
+lose four default Linux capabilities", 2026-11-06). An app that needs one
+has to list it in `privileged`.
+
+config.yaml is unchanged and requests none of them. The top-level AppArmor
+profile already allows none of the four, Supervisor creates the selected
+DRM and input nodes, `udevd` is never started, and nothing calls `mknod`,
+`setcap`, PAM or a raw socket. The Chromium child profile's `sys_admin`
+and `sys_ptrace` apply inside Chromium's own user namespace and are not
+among the four. The multicast plugin deprecation (developer blog, "The
+multicast plugin is being deprecated", 2026-11-17) does not apply: the app
+does no mDNS, SSDP or multicast discovery. The expected rating stays 8/8.
+Evidence and the device test are in security.md under "Supervisor 2026.12
+reduced default capabilities". The device test has not been run.
+
+Revisit if the device test logs `Operation not permitted` from a call
+confirmed to need one of the four, or if a change adds a profile rule for
+one of them.
