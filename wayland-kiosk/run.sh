@@ -297,6 +297,35 @@ if [ "$KIOSK_PLATFORM" != "haos" ] && command -v udevadm >/dev/null 2>&1; then
     fi
 fi
 
+# Chromium's DevTools port (127.0.0.1:9222) gives whoever reaches it full
+# control of the logged-in dashboard, including Home Assistant's tokens. In
+# the container only this app shares that loopback; on a standalone host
+# every local account and service does. Allow only root and the kiosk user
+# (the control API, which runs as kiosk) to connect, and refuse to start the
+# browser without that rule; see docs/security.md.
+if [ "$KIOSK_PLATFORM" != "haos" ]; then
+    kiosk_uid=$(id -u kiosk)
+    if ! command -v nft >/dev/null 2>&1; then
+        bashio::log.fatal "nft (package nftables) is missing, so Chromium's DevTools port cannot be limited to the kiosk user. Re-run pi/install.sh to install it."
+        exit 1
+    fi
+    if ! nft -f - <<NFTEOF
+table inet ha_kiosk_cdp
+delete table inet ha_kiosk_cdp
+table inet ha_kiosk_cdp {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        oifname "lo" tcp dport 9222 meta skuid != { 0, ${kiosk_uid} } reject with tcp reset
+    }
+}
+NFTEOF
+    then
+        bashio::log.fatal "Could not install the nftables rule that limits Chromium's DevTools port to the kiosk user; not starting the browser."
+        exit 1
+    fi
+    bashio::log.info "DevTools port 9222 limited to root and the kiosk user (nftables table inet ha_kiosk_cdp)."
+fi
+
 # Wait for Home Assistant to serve HTTP before launching the browser
 # (boot ordering); see docs/design.md.
 ha_wait=0
@@ -343,7 +372,9 @@ wait_for_wayland_socket() {
     export WAYLAND_DISPLAY="$wl_display"
     if [ "$SCREEN_TIMEOUT" -gt 0 ] 2>/dev/null; then
         bashio::log.info "Setting screen timeout to ${SCREEN_TIMEOUT} seconds on ${ACTIVE_OUTPUT}..."
-        exec swayidle -w \
+        # As the kiosk user, like the control API that may later replace it
+        # with `killall swayidle`; a root swayidle could not be stopped there.
+        exec python3 "$APP_DIR/prepare_runtime.py" launch swayidle -w \
             timeout "$SCREEN_TIMEOUT" "wlr-randr --output $ACTIVE_OUTPUT --off" \
             resume "wlr-randr --output $ACTIVE_OUTPUT --on"
     else
@@ -353,6 +384,8 @@ wait_for_wayland_socket() {
 
 # REST API server. It must inherit the compositor's WAYLAND_DISPLAY or all
 # wlr-randr/wtype endpoints fail even though the HTTP server itself is up.
+# It starts as root only to read the root-only options file (and an optional
+# TLS key), then drops to the kiosk user before serving; see rest_server.run.
 export KIOSK_OUTPUT="$ACTIVE_OUTPUT"
 (
     wl_display=$(wait_for_wayland_socket) || {

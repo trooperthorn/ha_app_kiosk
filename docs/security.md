@@ -8,8 +8,12 @@ shared filesystem mappings; only the app-private /data volume persists.
 
 ## Process separation and AppArmor
 
-Root performs bounded setup and runs seatd plus the control/watchdog service.
-Cage and Chromium run as uid 1000 (kiosk). Browser launch strips Supervisor
+Root performs bounded setup and runs seatd. The control/watchdog service
+starts as root only to read the root-only options file (and, on a standalone
+host, an optional TLS key), then drops permanently to the kiosk user before
+it opens a socket; the drop is verified, and a failed drop stops the
+service. Cage, Chromium and swayidle run as uid 1000 (kiosk), so the service
+can still stop and restart them. Browser launch strips Supervisor
 service tokens and credentials from its environment. Options are root-only;
 profile and certificate databases belong to kiosk. Profile rewrites and
 certificate imports run as kiosk, never as root over browser-writable files.
@@ -55,6 +59,18 @@ apps cannot directly reach it. Other internal apps can reach the enabled API
 but still require its token for commands. HTTP is appropriate to the local
 app network when explicitly enabled; do not expose this API through a proxy
 or publish its port without designing that additional authentication boundary.
+
+On a standalone host (pi/) neither boundary comes for free. Loopback is the
+host's, so run.sh loads an nftables rule (table inet ha_kiosk_cdp) that lets
+only root and the kiosk user connect to the CDP port, and refuses to start
+the browser without it. Every interface is the LAN, so the control API binds
+127.0.0.1 unless KIOSK_API_BIND names an address, can serve HTTPS through
+KIOSK_API_TLS_CERT/KIOSK_API_TLS_KEY, and logs a warning when it listens on a
+non-loopback address over plain HTTP. See pi/README.md.
+
+Background watchers (watchdog, freeze watcher, crash monitor and the rest)
+are held by the service and restarted after an unexpected exception, which is
+logged with its traceback, so one error cannot silently end self-healing.
 
 Invalid/unreadable options fail startup. Command execution remains an explicit
 binary allowlist using exec arguments, not a shell. Timed-out child commands

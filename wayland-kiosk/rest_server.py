@@ -6,7 +6,8 @@ import time
 import urllib.request
 import json
 import hmac
-from security_config import effective_ha_url, load_options, validate_options, validate_url, origin
+import ssl
+from security_config import effective_ha_url, load_options, standalone, validate_options, validate_url, origin
 from credential_login import credential_login
 from crash_monitor import watch_crashes, memory_events, process_census
 from typing import Any, Dict, Optional
@@ -22,6 +23,9 @@ WATCHDOG_FAILURE_LIMIT = 3
 WATCHDOG_INTERVAL = 30
 DISPLAY_POLL_INTERVAL = 2
 MEMORY_LOG_INTERVAL = 1800
+# Delay before a background task that raised is started again.
+TASK_RESTART_DELAY = 30
+API_PORT = 8034
 # Chromium's own error pages (unreachable host, DNS failure, renderer crash
 # recovery) all report this document URI while the renderer itself stays
 # perfectly responsive; see docs/operations.md.
@@ -728,21 +732,88 @@ async def health_handler(request):
     })
 
 
-async def main():
-    logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+# The event loop keeps only weak references to tasks; holding them here stops
+# a running watcher from being garbage-collected mid-flight.
+BACKGROUND_TASKS: set = set()
+
+
+def start_supervised(name, factory, restart_delay=TASK_RESTART_DELAY):
+    """Run factory() as a named background task that is never lost silently.
+
+    A task that returns normally is finished (the watchdog returns after it
+    has stopped Cage). A task that raises is logged with its traceback and
+    started again after restart_delay, so one unexpected error cannot leave
+    the kiosk without its watchdog or freeze watcher.
+    """
+    async def runner():
+        while True:
+            try:
+                await factory()
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logging.exception(
+                    "Background task %s failed; restarting it in %ds.", name, restart_delay
+                )
+                await asyncio.sleep(restart_delay)
+
+    task = asyncio.create_task(runner(), name=name)
+    BACKGROUND_TASKS.add(task)
+    task.add_done_callback(BACKGROUND_TASKS.discard)
+    return task
+
+
+def api_bind_address() -> str:
+    """Where the control API listens.
+
+    In the container the address is on the Supervisor bridge only (no
+    published ports), so every interface is right. On a standalone host every
+    interface is the LAN, so the default there is loopback and exposing it is
+    an explicit KIOSK_API_BIND choice; see pi/README.md.
+    """
+    configured = os.environ.get('KIOSK_API_BIND')
+    if configured:
+        return configured
+    return '127.0.0.1' if standalone() else '0.0.0.0'  # nosec B104
+
+
+def api_ssl_context() -> Optional[ssl.SSLContext]:
+    """TLS for the control API when KIOSK_API_TLS_CERT and _KEY are set.
+
+    Loaded before the privilege drop so the key file can stay root-only.
+    Setting only one of the two is a configuration error, not plain HTTP.
+    """
+    cert = os.environ.get('KIOSK_API_TLS_CERT')
+    key = os.environ.get('KIOSK_API_TLS_KEY')
+    if not cert and not key:
+        return None
+    if not (cert and key):
+        raise ValueError('Set both KIOSK_API_TLS_CERT and KIOSK_API_TLS_KEY, or neither')
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(cert, key)
+    return context
+
+
+def is_loopback(address: str) -> bool:
+    return address in ('127.0.0.1', '::1', 'localhost') or address.startswith('127.')
+
+
+async def main(ssl_context: Optional[ssl.SSLContext] = None):
     logging.info("Starting kiosk watchdog services...")
-    asyncio.create_task(credential_login(OPTIONS, cdp_page_command))
-    asyncio.create_task(report_browser_timezone())
-    asyncio.create_task(watch_crashes(RUNTIME_STATE))
+    start_supervised("credential_login", lambda: credential_login(OPTIONS, cdp_page_command))
+    start_supervised("report_browser_timezone", report_browser_timezone)
+    start_supervised("watch_crashes", lambda: watch_crashes(RUNTIME_STATE))
     logging.info("Browser crash event monitor initialized (no ptrace capability).")
-    asyncio.create_task(process_census(RUNTIME_STATE))
+    start_supervised("process_census", lambda: process_census(RUNTIME_STATE))
     logging.info("Chromium process census initialized (logs when a child process or target comes or goes).")
-    asyncio.create_task(chromium_watchdog())
+    start_supervised("chromium_watchdog", chromium_watchdog)
     logging.info("Chromium Watchdog initialized.")
-    asyncio.create_task(display_freeze_watcher())
+    start_supervised("display_freeze_watcher", display_freeze_watcher)
     logging.info("Display freeze watcher initialized.")
-    asyncio.create_task(dashboard_return_watcher())
-    asyncio.create_task(memory_reporter())
+    start_supervised("dashboard_return_watcher", dashboard_return_watcher)
+    start_supervised("memory_reporter", memory_reporter)
     logging.info("Memory reporter initialized (one line every %ds).", MEMORY_LOG_INTERVAL)
 
     if OPTIONS.get('control_api_enabled', False):
@@ -751,17 +822,36 @@ async def main():
         app.router.add_get('/api/health', health_handler)
         runner = web.AppRunner(app)
         await runner.setup()
-        # Bridge-only container; no published ports. Core uses the app DNS name.
-        # On a standalone host this address is on the LAN; KIOSK_API_BIND can
-        # narrow it to one interface address. See pi/README.md.
-        bind = os.environ.get('KIOSK_API_BIND') or '0.0.0.0'  # nosec B104
-        site = web.TCPSite(runner, bind, 8034, reuse_address=True)
+        bind = api_bind_address()
+        site = web.TCPSite(runner, bind, API_PORT, reuse_address=True, ssl_context=ssl_context)
         await site.start()
-        logging.info('Authenticated control API listening on %s port 8034.', bind)
+        scheme = 'HTTPS' if ssl_context else 'HTTP'
+        logging.info('Authenticated control API listening on %s port %d (%s).', bind, API_PORT, scheme)
+        if standalone() and not ssl_context and not is_loopback(bind):
+            logging.warning(
+                'The control API is reachable from the network over plain HTTP, so its '
+                'bearer token crosses the network unencrypted. Set KIOSK_API_TLS_CERT and '
+                'KIOSK_API_TLS_KEY, or limit port %d to the Home Assistant host with a '
+                'firewall rule; see pi/README.md.', API_PORT)
     else:
         logging.info('Control API disabled; browser watchdog remains active.')
 
     await asyncio.Event().wait()
 
+
+def run():
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+    # Everything that needs root (the 0600 options file, a root-only TLS key)
+    # has been read by now: OPTIONS at import, the TLS context here. The
+    # network-facing server itself runs as the unprivileged kiosk user, which
+    # owns Cage, Chromium and the Wayland socket it drives.
+    ssl_context = api_ssl_context()
+    if os.geteuid() == 0:
+        from prepare_runtime import drop_privileges
+        drop_privileges()
+        logging.info("Control API and watchdog running as the kiosk user.")
+    asyncio.run(main(ssl_context))
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    run()

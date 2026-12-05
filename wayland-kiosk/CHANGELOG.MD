@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- Security: the control API and watchdog now drop from root to the `kiosk`
+  user after reading the root-only options file, before opening a socket.
+  A bug in the network-facing server can no longer act as root (in the
+  container, or on the host with the Raspberry Pi service). The static
+  screen-timeout `swayidle` also runs as `kiosk`, so `display_on`'s
+  `timeout` can still replace it.
+- Security (Raspberry Pi): Chromium's DevTools port is limited to root and
+  the `kiosk` user with an nftables rule loaded on every start; the browser
+  does not start without it. Before this, any local account or service on
+  the Pi could take over the logged-in dashboard. `install.sh` now installs
+  `nftables`; re-run it when updating.
+- Security (Raspberry Pi), behavior change: the control API listens on
+  `127.0.0.1` unless `KIOSK_API_BIND` names an address, and can serve HTTPS
+  with `KIOSK_API_TLS_CERT` and `KIOSK_API_TLS_KEY`. A plain-HTTP API on a
+  network address logs a warning. Pi installs that call the API from Home
+  Assistant must set `KIOSK_API_BIND`; see pi/README.md. The Home Assistant
+  OS app is unchanged.
+- Fix: background watchers (watchdog, freeze watcher, crash monitor, memory
+  reporter and others) are now held for the life of the service and
+  restarted 30 seconds after an unexpected exception, which is logged with
+  its traceback. Before, a task could be garbage-collected or die without a
+  log line, leaving the kiosk without self-healing.
+
 - Fix: with `lock_navigation` on (the default), a dashboard card that embeds
   another site in an iframe, such as `https://web.weatherwise.app`, showed
   Chromium's blocked page in the frame, because the managed policy allowed

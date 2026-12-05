@@ -310,33 +310,58 @@ journalctl -u ha-kiosk.service -b --no-pager | tail -n 40
 
 On Home Assistant OS the control API (port 8034) is reachable only from the
 Supervisor's internal network. On the Pi, enabling `control_api_enabled`
-exposes it on the LAN, and Home Assistant's `rest_command` entries must
-target `http://<pi-address>:8034/api`.
+listens on **loopback only** (`127.0.0.1`) by default, so Home Assistant on
+another machine cannot reach it until you choose an address to expose.
+
+To let Home Assistant reach it, add a drop-in
+(`sudo systemctl edit ha-kiosk.service`) that binds the Pi's LAN address
+and, preferably, turns on TLS:
+
+```ini
+[Service]
+Environment=KIOSK_API_BIND=192.0.2.10
+Environment=KIOSK_API_TLS_CERT=/etc/ha-kiosk/api.crt
+Environment=KIOSK_API_TLS_KEY=/etc/ha-kiosk/api.key
+```
+
+`rest_command` entries then target `https://<pi-address>:8034/api` (or
+`http://` without TLS). The certificate and key are read before the service
+drops to the `kiosk` user, so keep the key `root:root 0600`. A self-signed
+certificate works; point `rest_command`'s `verify_ssl` at it or turn it off
+for that one host. Setting only one of the two TLS variables stops the API
+from starting.
 
 What protects it there, and what does not:
 
 - Enforced: `POST /api` requires the bearer `api_token` (at least 32
   characters, or the service refuses to start), rejects browser-origin
   requests, and accepts only the fixed command list in `rest_server.py`.
+- Enforced: the API and watchdog read the root-only options file, then run
+  as the unprivileged `kiosk` user, the same account as Cage and Chromium.
 - Not protected: `GET /api/health` is unauthenticated by design
-  (`docs/security.md`), so anything on the LAN can read uptime, crash and
-  memory counters.
-- Not encrypted: the API is plain HTTP, so the token crosses the LAN in the
-  clear. On Home Assistant OS it never left the host.
-- The API process runs as root, as it does in the container, but without
-  the container around it.
+  (`docs/security.md`), so anything that can reach the port can read
+  uptime, crash and memory counters.
+- Not encrypted without TLS: plain HTTP sends the token across the LAN in
+  the clear, and the service logs a warning when it is bound to a
+  non-loopback address that way. Either set the TLS variables above or
+  restrict port 8034 to the Home Assistant server's address in your
+  firewall.
 
-To narrow exposure, bind the API to one address with a drop-in
-(`sudo systemctl edit ha-kiosk.service`):
+Leave `control_api_enabled` false if you do not use it; the browser
+watchdog runs either way.
 
-```ini
-[Service]
-Environment=KIOSK_API_BIND=192.0.2.10
-```
+## Chromium DevTools port
 
-and restrict port 8034 to the Home Assistant server's address in your
-firewall. Leave `control_api_enabled` false if you do not use it; the
-browser watchdog runs either way.
+The watchdog and control API drive Chromium through its DevTools port,
+`127.0.0.1:9222`. Anything that connects there controls the logged-in
+dashboard, including the Home Assistant tokens it holds. In the container
+only the app shares that loopback; on the Pi every local account and
+service does. On every start `run.sh` therefore loads an nftables table,
+`inet ha_kiosk_cdp`, that resets connections to that port from any user
+other than root and `kiosk`, and it refuses to start the browser if `nft` is
+missing or the rule cannot be loaded. `install.sh` installs `nftables`, and
+`--uninstall` removes the table. Check it with
+`sudo nft list table inet ha_kiosk_cdp`.
 
 ## Touch and rotation
 
@@ -393,7 +418,8 @@ Assistant OS app is unaffected when they are absent.
 | `KIOSK_CAGE_BIN` | `/usr/bin/cage` | `/usr/local/bin/cage` | Compositor binary |
 | `KIOSK_CHROMIUM_BIN` | `/usr/bin/chromium` | `/usr/lib/chromium/chromium` | Browser launcher; falls back to `chromium-browser` if missing |
 | `KIOSK_EXTRA_GROUPS` | `audio` | empty | Extra groups for the `kiosk` user, comma-separated |
-| `KIOSK_API_BIND` | unset | `0.0.0.0` | Control API listen address |
+| `KIOSK_API_BIND` | unset | `127.0.0.1` on the Pi, `0.0.0.0` in the container | Control API listen address |
+| `KIOSK_API_TLS_CERT`, `KIOSK_API_TLS_KEY` | unset | unset | Serve the control API over HTTPS; set both or neither |
 
 ## Retiring the Home Assistant OS app
 
