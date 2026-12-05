@@ -24,6 +24,28 @@
   restarted 30 seconds after an unexpected exception, which is logged with
   its traceback. Before, a task could be garbage-collected or die without a
   log line, leaving the kiosk without self-healing.
+- Security: the control API validates its inputs before running anything.
+  `display_on`'s `timeout` must be whole seconds from 0 to 86400 (a string
+  used to return a 500, `true` started swayidle, a negative number was
+  silently accepted). `wlr_randr` accepts only a fixed list of `wlr-randr`
+  flags with plain-token values, in a string of at most 256 characters.
+- Security: unauthenticated `GET /api/health` no longer returns
+  `last_crash` (it names the page that died); send the API token to get it.
+- Security: root's ownership setup of the browser home and profile now
+  works through directory descriptors (`O_NOFOLLOW`, `fchown`, `os.fwalk`),
+  so swapping a path for a symlink mid-setup cannot redirect it.
+- Security (Raspberry Pi): `ha-kiosk.service` adds `ProtectKernelModules`,
+  `ProtectKernelLogs`, `ProtectControlGroups`, `ProtectHostname`,
+  `LockPersonality`, `RestrictSUIDSGID`, `RestrictRealtime`,
+  `SystemCallArchitectures=native` and `RestrictAddressFamilies`.
+- Fix (Raspberry Pi): `memory.events` in crash and watchdog diagnostics is
+  read from the service's own cgroup instead of the host's root cgroup.
+- Performance: DevTools calls share one HTTP client instead of a new
+  session (and a thread for a blocking `urllib` call) each time; the process
+  census keeps one session instead of opening one a minute; the crash-dump
+  directory walk runs off the event loop; the freeze watcher polls
+  `wlr-randr` every 5 seconds instead of 2; `run.sh` reads all options in
+  one Python start instead of one per option.
 
 - Fix: with `lock_navigation` on (the default), a dashboard card that embeds
   another site in an iframe, such as `https://web.weatherwise.app`, showed

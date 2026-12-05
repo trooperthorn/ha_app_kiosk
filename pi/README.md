@@ -340,7 +340,8 @@ What protects it there, and what does not:
   as the unprivileged `kiosk` user, the same account as Cage and Chromium.
 - Not protected: `GET /api/health` is unauthenticated by design
   (`docs/security.md`), so anything that can reach the port can read
-  uptime, crash and memory counters.
+  uptime, crash and memory counters. The crashed page's path
+  (`last_crash`) is returned only with the token.
 - Not encrypted without TLS: plain HTTP sends the token across the LAN in
   the clear, and the service logs a warning when it is bound to a
   non-loopback address that way. Either set the TLS variables above or
@@ -392,7 +393,14 @@ With `rotate_display` set to `normal`, none of this matters.
 `ha-kiosk.service` sets `PrivateTmp`, `ProtectHome`, and
 `ProtectSystem=full` with write access only to `/etc/ha-kiosk` and the three
 Chromium policy directories. These limit what the root-owned parts of the
-service can write. They are not a substitute for the container and AppArmor
+service can write. It also sets `ProtectKernelModules`, `ProtectKernelLogs`,
+`ProtectControlGroups`, `ProtectHostname`, `LockPersonality`,
+`RestrictSUIDSGID`, `RestrictRealtime`, `SystemCallArchitectures=native` and
+`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`. Settings that
+would cut off the GPU and touch devices, make `/sys` read-only, or break
+Chromium's sandbox or JIT are deliberately left out; the unit file lists
+them. `systemd-analyze security ha-kiosk.service` shows the resulting
+exposure score. They are not a substitute for the container and AppArmor
 profile the Home Assistant OS app runs under, and no AppArmor profile is
 installed on the Pi.
 

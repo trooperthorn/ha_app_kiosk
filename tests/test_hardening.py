@@ -130,6 +130,156 @@ class PrivilegeDropTests(unittest.TestCase):
                 prepare_runtime.drop_privileges()
 
 
+class InputValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.server = load_server()
+
+    def test_blank_timeout(self):
+        for value in (None, 0, 1, 600, 86400):
+            self.assertTrue(self.server.valid_blank_timeout(value), value)
+        for value in (True, False, -1, 86401, 1.5, '60', [], {}):
+            self.assertFalse(self.server.valid_blank_timeout(value), value)
+
+    def test_wlr_randr_accepts_display_configuration(self):
+        parse = self.server.wlr_randr_arguments
+        self.assertEqual(parse('--output HDMI-A-1 --mode 1920x1080@60Hz --pos 0,0 --scale 1.5'),
+                         ['--output', 'HDMI-A-1', '--mode', '1920x1080@60Hz', '--pos', '0,0', '--scale', '1.5'])
+        self.assertEqual(parse('--output DP-1 --transform 270'), ['--output', 'DP-1', '--transform', '270'])
+        self.assertEqual(parse('--json'), ['--json'])
+
+    def test_wlr_randr_refuses_everything_else(self):
+        parse = self.server.wlr_randr_arguments
+        for value in (None, 42, ['--on'], '--output "unterminated', '--help', '--output DP-1 --bogus',
+                      '--output $(reboot)', '--output a;b', '--output /etc/passwd', 'x' * 257):
+            self.assertIsNone(parse(value), value)
+
+
+class HealthTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+        spec = importlib.util.spec_from_file_location('health_server', APP / 'rest_server.py')
+        self.server = importlib.util.module_from_spec(spec)
+        with patch('security_config.load_options', return_value={'control_api_enabled': True, 'api_token': 'a' * 32}):
+            spec.loader.exec_module(self.server)
+        self.server.RUNTIME_STATE['last_crash'] = {'url': 'http://homeassistant:8123/lovelace/secret'}
+        app = web.Application()
+        app.router.add_get('/api/health', self.server.health_handler)
+        self.client = TestClient(TestServer(app))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    async def test_last_crash_needs_the_token(self):
+        body = await (await self.client.get('/api/health')).json()
+        self.assertNotIn('last_crash', body)
+        self.assertIn('renderer_crashes', body)
+        wrong = await (await self.client.get('/api/health', headers={'Authorization': 'Bearer ' + 'b' * 32})).json()
+        self.assertNotIn('last_crash', wrong)
+        right = await (await self.client.get('/api/health', headers={'Authorization': 'Bearer ' + 'a' * 32})).json()
+        self.assertEqual(right['last_crash']['url'], 'http://homeassistant:8123/lovelace/secret')
+
+
+class CgroupTests(unittest.TestCase):
+    def test_memory_events_follow_the_service_cgroup(self):
+        import crash_monitor
+        from unittest.mock import mock_open
+        with patch('builtins.open', mock_open(read_data='0::/system.slice/ha-kiosk.service\n')):
+            self.assertEqual(crash_monitor.cgroup_dir(), '/sys/fs/cgroup/system.slice/ha-kiosk.service')
+        with patch('builtins.open', mock_open(read_data='0::/\n')):
+            self.assertEqual(crash_monitor.cgroup_dir(), '/sys/fs/cgroup')
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'O_NOFOLLOW/fwalk behavior is POSIX-only')
+class OwnershipTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__('shutil').rmtree, self.root)
+
+    def test_symlinked_directory_is_refused(self):
+        import prepare_runtime
+        target = self.root / 'target'
+        target.mkdir()
+        link = self.root / 'link'
+        link.symlink_to(target)
+        with self.assertRaises(ValueError):
+            prepare_runtime.own_directory(link, os.getuid(), os.getgid())
+
+    def test_tree_walk_does_not_follow_links(self):
+        import prepare_runtime
+        outside = self.root / 'outside'
+        outside.mkdir()
+        (outside / 'victim').write_text('x')
+        tree = self.root / 'tree'
+        (tree / 'sub').mkdir(parents=True)
+        (tree / 'sub' / 'file').write_text('x')
+        (tree / 'escape').symlink_to(outside)
+        seen = []
+        real_chown = os.chown
+
+        def record(name, uid, gid, *, dir_fd=None, follow_symlinks=True):
+            seen.append((name, follow_symlinks))
+            return real_chown(name, uid, gid, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+        with patch.object(prepare_runtime.os, 'chown', side_effect=record):
+            prepare_runtime.chown_tree(tree, os.getuid(), os.getgid())
+        names = {name for name, _ in seen}
+        self.assertEqual(names, {'sub', 'escape', 'file'})
+        self.assertTrue(all(follow is False for _, follow in seen))
+        self.assertNotIn('victim', names)
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'runs bash')
+class RunShOptionTests(unittest.TestCase):
+    def read(self, options, *queries):
+        import json
+        import subprocess
+        import tempfile
+        run_sh = (APP / 'run.sh').read_text(encoding='utf-8')
+        start = run_sh.index('eval "$(python3 - "$OPTIONS_FILE"')
+        end = run_sh.index('\n}\n', run_sh.index('read_option() {')) + 3
+        with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as handle:
+            json.dump(options, handle)
+        self.addCleanup(os.unlink, handle.name)
+        script = 'set -euo pipefail\nOPTIONS_FILE="$1"\n' + run_sh[start:end] + ''.join(
+            f'read_option {key} {fallback}\n' for key, fallback in queries)
+        result = subprocess.run(['bash', '-c', script, 'bash', handle.name],
+                                capture_output=True, text=True, check=True)
+        return result.stdout.splitlines()
+
+    def test_values_match_the_old_per_key_reader(self):
+        options = {'dark_mode': False, 'browser_refresh': 12000, 'login_delay': 10.5,
+                   'ha_dashboard': "it's $(touch /tmp/pwned) `x`", 'time_zone': None,
+                   'gpu_devices': ['/dev/dri/card0'], 'empty': ''}
+        self.assertEqual(
+            self.read(options, ('dark_mode', 'true'), ('browser_refresh', '0'), ('login_delay', '1'),
+                      ('ha_dashboard', 'lovelace'), ('time_zone', 'UTC'), ('gpu_devices', 'none'),
+                      ('missing', 'fallback'), ('empty', 'fallback')),
+            ['false', '12000', '10.5', "it's $(touch /tmp/pwned) `x`", 'UTC', 'none', 'fallback', ''])
+
+    def test_unreadable_options_fall_back(self):
+        import subprocess
+        run_sh = (APP / 'run.sh').read_text(encoding='utf-8')
+        start = run_sh.index('eval "$(python3 - "$OPTIONS_FILE"')
+        end = run_sh.index('\n}\n', run_sh.index('read_option() {')) + 3
+        script = 'set -euo pipefail\nOPTIONS_FILE=/nonexistent/options.json\n' + run_sh[start:end] + 'read_option dark_mode true\n'
+        self.assertEqual(subprocess.run(['bash', '-c', script], capture_output=True, text=True,
+                                        check=True).stdout, 'true\n')
+
+
+class ServiceUnitTests(unittest.TestCase):
+    def test_hardening_present_and_device_breaking_settings_absent(self):
+        unit = (PI / 'ha-kiosk.service').read_text(encoding='utf-8')
+        directives = {line.split('=', 1)[0] for line in unit.splitlines()
+                      if '=' in line and not line.startswith('#')}
+        for name in ('ProtectKernelModules', 'ProtectKernelLogs', 'ProtectControlGroups',
+                     'LockPersonality', 'RestrictSUIDSGID', 'RestrictAddressFamilies'):
+            self.assertIn(name, directives)
+        for name in ('PrivateDevices', 'DeviceAllow', 'ProtectClock', 'ProtectKernelTunables',
+                     'RestrictNamespaces', 'MemoryDenyWriteExecute', 'NoNewPrivileges'):
+            self.assertNotIn(name, directives)
+
+
 class ScriptGuardTests(unittest.TestCase):
     def test_server_drops_privileges_before_serving(self):
         source = (APP / 'rest_server.py').read_text(encoding='utf-8')

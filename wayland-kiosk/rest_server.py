@@ -1,15 +1,15 @@
 import os
+import re
 import shlex
 import logging
 import asyncio
 import time
-import urllib.request
 import json
 import hmac
 import ssl
 from security_config import effective_ha_url, load_options, standalone, validate_options, validate_url, origin
 from credential_login import credential_login
-from crash_monitor import watch_crashes, memory_events, process_census
+from crash_monitor import cgroup_dir, watch_crashes, memory_events, process_census
 from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
@@ -21,7 +21,9 @@ WATCHDOG_RENDERER_TIMEOUT = 15
 WATCHDOG_FINAL_TIMEOUT = 30
 WATCHDOG_FAILURE_LIMIT = 3
 WATCHDOG_INTERVAL = 30
-DISPLAY_POLL_INTERVAL = 2
+# Each poll spawns one wlr-randr process; 5s keeps the freeze prompt while
+# spawning 60% fewer processes than the original 2s.
+DISPLAY_POLL_INTERVAL = 5
 MEMORY_LOG_INTERVAL = 1800
 # Delay before a background task that raised is started again.
 TASK_RESTART_DELAY = 30
@@ -69,7 +71,21 @@ RETURN_EXEMPT_PREFIXES = ("/auth/",)
 
 # Command whitelist enforced by execute_command/start_background_command;
 # see docs/security.md.
-ALLOWED_COMMANDS = {"wlr-randr", "wtype", "killall", "swayidle"}
+ALLOWED_COMMANDS = frozenset({"wlr-randr", "wtype", "killall", "swayidle"})
+
+# The wlr_randr command accepts only these wlr-randr flags, and every value
+# must be a plain token (connector names, modes such as 1920x1080@60Hz,
+# positions such as 0,0, scales, transforms); see docs/security.md.
+WLR_RANDR_FLAGS = frozenset({
+    "--output", "--on", "--off", "--toggle", "--mode", "--custom-mode",
+    "--preferred", "--pos", "--transform", "--scale", "--adaptive-sync", "--json",
+})
+WLR_RANDR_VALUE = re.compile(r"^[A-Za-z0-9._@:,+x-]{1,64}$")
+WLR_RANDR_MAX_ARGS = 256
+# Largest display_on blanking timeout accepted, in seconds (one day).
+MAX_BLANK_TIMEOUT = 86400
+
+CDP_BASE = "http://127.0.0.1:9222"
 
 OPTIONS = validate_options(load_options())
 API_TOKEN: Optional[str] = OPTIONS.get("api_token") or None
@@ -105,10 +121,10 @@ def register_function(name, optional=None, required=None, validators=None):
     return decorator
 
 
-async def execute_command(cmd_list, timeout=SHORT_TIMEOUT, log_prefix="", allow_command=False, print_stdout=True):
+async def execute_command(cmd_list, timeout=SHORT_TIMEOUT, log_prefix="", print_stdout=True):
     """Safe execution wrapper enforcing the command whitelist."""
-    if not allow_command or cmd_list[0] not in ALLOWED_COMMANDS:
-        return {"success": False, "error": f"Command {cmd_list[0]} not whitelisted."}
+    if not cmd_list or cmd_list[0] not in ALLOWED_COMMANDS:
+        return {"success": False, "error": "Command is not whitelisted."}
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd_list, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
@@ -133,7 +149,7 @@ async def query_display_on() -> Optional[bool]:
     """Query wlr-randr for the current output power state, or None on failure."""
     result = await execute_command(
         ["wlr-randr"], print_stdout=False, timeout=SHORT_TIMEOUT,
-        log_prefix="display_poll", allow_command=True,
+        log_prefix="display_poll",
     )
     if not result["success"]:
         return None
@@ -177,17 +193,7 @@ def container_memory() -> tuple:
     cgroup v2 first, then v1. An "unlimited" v1 limit is a sentinel near the
     word size rather than a real number, so it is reported as no limit.
     """
-    # In a container the cgroup namespace makes this "/"; under systemd it is
-    # the service's own cgroup, e.g. /system.slice/ha-kiosk.service.
-    group = "/"
-    try:
-        with open("/proc/self/cgroup", encoding="utf-8") as handle:
-            for line in handle:
-                if line.startswith("0::"):
-                    group = line.strip()[3:] or "/"
-    except OSError:
-        pass
-    base = "/sys/fs/cgroup" + group.rstrip("/")
+    base = cgroup_dir()
     used = _read_int(base + "/memory.current")
     if used is not None:
         limit = _read_int(base + "/memory.max")  # "max" -> None
@@ -264,12 +270,28 @@ async def memory_reporter():
         await asyncio.sleep(MEMORY_LOG_INTERVAL)
 
 
-def read_cdp_targets(timeout: float = SHORT_TIMEOUT):
-    """Read Chromium's DevTools target list. Blocking; call in a thread."""
-    with urllib.request.urlopen(
-        "http://127.0.0.1:9222/json", timeout=timeout
+# One HTTP client for every DevTools call this process makes, instead of a
+# new session (connector, resolver) per call. Bound to the running loop and
+# recreated if that loop changes, as it does between test cases.
+_HTTP: Dict[str, Any] = {"loop": None, "session": None}
+
+
+def http_session() -> ClientSession:
+    loop = asyncio.get_running_loop()
+    session = _HTTP["session"]
+    if session is None or session.closed or _HTTP["loop"] is not loop:
+        session = ClientSession()
+        _HTTP.update(loop=loop, session=session)
+    return session
+
+
+async def read_cdp_targets(timeout: float = SHORT_TIMEOUT):
+    """Read Chromium's DevTools target list."""
+    async with http_session().get(
+        f"{CDP_BASE}/json", timeout=ClientTimeout(total=timeout)
     ) as response:
-        return json.loads(response.read())
+        response.raise_for_status()
+        return await response.json(content_type=None)
 
 
 async def cdp_page_command(
@@ -280,31 +302,27 @@ async def cdp_page_command(
 ) -> Dict[str, Any]:
     """Send one serialized command to the first Chromium page target."""
     try:
-        async with CDP_LOCK:
-            targets = await asyncio.to_thread(
-                read_cdp_targets, min(timeout, SHORT_TIMEOUT)
-            )
+        async with CDP_LOCK, asyncio.timeout(timeout + SHORT_TIMEOUT):
+            targets = await read_cdp_targets(min(timeout, SHORT_TIMEOUT))
             page = next((target for target in targets if target.get("type") == "page"), None)
             if not page or not page.get("webSocketDebuggerUrl"):
                 return {"success": False, "error": "No Chromium page target found"}
 
-            client_timeout = ClientTimeout(total=timeout + SHORT_TIMEOUT)
-            async with ClientSession(timeout=client_timeout) as session:
-                async with session.ws_connect(
-                    page["webSocketDebuggerUrl"],
-                    receive_timeout=timeout,
-                ) as ws:
-                    await ws.send_json({"id": 1, "method": method, "params": params or {}})
-                    async for message in ws:
-                        if message.type == WSMsgType.TEXT:
-                            response = json.loads(message.data)
-                            if response.get("id") != 1:
-                                continue
-                            if "error" in response:
-                                return {"success": False, "error": response["error"]}
-                            return {"success": True, "result": response.get("result", {})}
-                        if message.type in (WSMsgType.CLOSED, WSMsgType.ERROR):
-                            break
+            async with http_session().ws_connect(
+                page["webSocketDebuggerUrl"],
+                receive_timeout=timeout,
+            ) as ws:
+                await ws.send_json({"id": 1, "method": method, "params": params or {}})
+                async for message in ws:
+                    if message.type == WSMsgType.TEXT:
+                        response = json.loads(message.data)
+                        if response.get("id") != 1:
+                            continue
+                        if "error" in response:
+                            return {"success": False, "error": response["error"]}
+                        return {"success": True, "result": response.get("result", {})}
+                    if message.type in (WSMsgType.CLOSED, WSMsgType.ERROR):
+                        break
             return {"success": False, "error": "Chromium closed the CDP connection"}
     except TimeoutError:
         error = f"CDP command {method} timed out after {timeout:g}s"
@@ -346,7 +364,7 @@ def on_dashboard(url: str) -> bool:
 async def current_page_url() -> Optional[str]:
     """URL of the first Chromium page target, or None if it cannot be read."""
     try:
-        targets = await asyncio.to_thread(read_cdp_targets)
+        targets = await read_cdp_targets()
     except Exception:
         return None
     return next((t.get("url", "") for t in targets if t.get("type") == "page"), None)
@@ -428,8 +446,7 @@ async def chromium_watchdog():
     while True:
         if RUNTIME_STATE["renderer_crashes"]:
             logging.error("Watchdog: recorded Chromium crash; restarting kiosk.")
-            await execute_command(["killall", "cage"], log_prefix="watchdog",
-                                  allow_command=True)
+            await execute_command(["killall", "cage"], log_prefix="watchdog")
             return
         if RUNTIME_STATE["display_frozen"]:
             await asyncio.sleep(WATCHDOG_INTERVAL)
@@ -462,8 +479,7 @@ async def chromium_watchdog():
                 # Never cancel restart just because evaluating '1' succeeds.
                 if not await display_health_probe(WATCHDOG_FINAL_TIMEOUT):
                     logging.error("Watchdog: display health failed final confirmation; restarting kiosk.")
-                    await execute_command(["killall", "cage"], log_prefix="watchdog",
-                                          allow_command=True)
+                    await execute_command(["killall", "cage"], log_prefix="watchdog")
                     return
                 failures = 0
                 RUNTIME_STATE["chromium_responsive"] = True
@@ -575,7 +591,34 @@ async def handle_screenshot(data: Payload) -> Dict[str, Any]:
     return {"success": True, "format": "png", "data": result["result"].get("data", "")}
 
 
-@register_function("display_on", optional=["timeout"])
+def valid_blank_timeout(value) -> bool:
+    """None, or whole seconds from 0 (disable) to one day; never a bool."""
+    return value is None or (type(value) is int and 0 <= value <= MAX_BLANK_TIMEOUT)
+
+
+def wlr_randr_arguments(value) -> Optional[list]:
+    """The argument list for the wlr_randr command, or None if refused.
+
+    Only the flags in WLR_RANDR_FLAGS, each value a plain token; nothing
+    that could name a file, open a pipe or reach another program.
+    """
+    if not isinstance(value, str) or len(value) > WLR_RANDR_MAX_ARGS:
+        return None
+    try:
+        args = shlex.split(value)
+    except ValueError:
+        return None
+    for arg in args:
+        if arg.startswith("-"):
+            if arg not in WLR_RANDR_FLAGS:
+                return None
+        elif not WLR_RANDR_VALUE.match(arg):
+            return None
+    return args
+
+
+@register_function("display_on", optional=["timeout"],
+                   validators={"timeout": valid_blank_timeout})
 async def handle_display_on(data: Payload) -> Dict[str, Any]:
     """Turn display on, optionally set swayidle blanking timeout."""
     if not KIOSK_OUTPUT:
@@ -589,7 +632,7 @@ async def handle_display_on(data: Payload) -> Dict[str, Any]:
     elif blank_timeout == 0:
         cmds += [["killall", "swayidle"]]
         log_msg = " Screen timeout disabled"
-    elif blank_timeout > 0:
+    else:
         t = str(blank_timeout)
         cmds += [
             ["killall", "swayidle"],
@@ -605,7 +648,7 @@ async def handle_display_on(data: Payload) -> Dict[str, Any]:
             results.append(await start_background_command(cmd, log_prefix="display_on"))
         else:
             results.append(await execute_command(
-                cmd, timeout=SHORT_TIMEOUT, log_prefix="display_on", allow_command=True
+                cmd, timeout=SHORT_TIMEOUT, log_prefix="display_on"
             ))
     logging.info("[display_on]%s", log_msg)
     return {"success": all(r["success"] for r in results), "results": results}
@@ -617,20 +660,16 @@ async def handle_display_off(data: Payload) -> Dict[str, Any]:
     if not KIOSK_OUTPUT:
         return {"success": False, "error": "KIOSK_OUTPUT is not set -- cannot target an output."}
     result = await execute_command(["wlr-randr", "--output", KIOSK_OUTPUT, "--off"],
-                                    timeout=SHORT_TIMEOUT, log_prefix="display_off", allow_command=True)
+                                    timeout=SHORT_TIMEOUT, log_prefix="display_off")
     return {"success": result["success"]}
 
 
-@register_function("wlr_randr", required=["args"])
+@register_function("wlr_randr", required=["args"],
+                   validators={"args": lambda value: wlr_randr_arguments(value) is not None})
 async def handle_wlr_randr(data: Payload) -> Dict[str, Any]:
-    """Run a whitelisted wlr-randr command; see docs/security.md."""
-    args = data["args"]
-    try:
-        args_list = shlex.split(args)
-    except ValueError as e:
-        return {"success": False, "error": f"Could not parse args: {e}"}
-
-    result = await execute_command(["wlr-randr"] + args_list, timeout=SHORT_TIMEOUT, log_prefix="wlr_randr", allow_command=True)
+    """Run wlr-randr with whitelisted flags only; see docs/security.md."""
+    args_list = wlr_randr_arguments(data["args"])
+    result = await execute_command(["wlr-randr"] + args_list, timeout=SHORT_TIMEOUT, log_prefix="wlr_randr")
     return {"success": result["success"], "result": result}
 
 
@@ -677,14 +716,21 @@ async def handle_launch_url(data: Payload) -> Dict[str, Any]:
 # SERVER INITIALIZATION & WATCHDOG EXECUTION
 
 
+def bearer_ok(request) -> bool:
+    """Constant-time check of the Authorization header against api_token."""
+    if not API_TOKEN:
+        return False
+    auth_header = request.headers.get('Authorization', '')
+    return hmac.compare_digest(auth_header.encode(), f'Bearer {API_TOKEN}'.encode())
+
+
 async def api_handler(request):
     """Handles incoming POST requests and routes them to the correct function."""
     if not OPTIONS.get('control_api_enabled', False) or not API_TOKEN:
         return web.json_response({"success": False, "error": "Control API disabled"}, status=503)
     if request.headers.get('Origin') is not None:
         return web.json_response({"success": False, "error": "Browser-origin requests are not accepted"}, status=403)
-    auth_header = request.headers.get('Authorization', '')
-    if not hmac.compare_digest(auth_header.encode(), f'Bearer {API_TOKEN}'.encode()):
+    if not bearer_ok(request):
         return web.json_response({"success": False, "error": "Unauthorized"}, status=401)
     if request.content_type != 'application/json':
         return web.json_response({"success": False, "error": "Use application/json"}, status=415)
@@ -712,8 +758,12 @@ async def api_handler(request):
 
 async def health_handler(request):
     """Unauthenticated read-only status, for external monitoring; see
-    docs/security.md for why this endpoint carries no token check."""
-    return web.json_response({
+    docs/security.md for why this endpoint carries no token check.
+
+    Counters only. last_crash names the page that died (its path), so it is
+    included only for a caller that presents the API token.
+    """
+    status = {
         "success": True,
         "app_uptime_seconds": round(time.monotonic() - START_TIME, 1),
         "display_on": RUNTIME_STATE["display_on"],
@@ -721,7 +771,6 @@ async def health_handler(request):
         "chromium_responsive": RUNTIME_STATE["chromium_responsive"],
         "navigation_locked": NAVIGATION_LOCKED,
         "renderer_crashes": RUNTIME_STATE["renderer_crashes"],
-        "last_crash": RUNTIME_STATE["last_crash"],
         "on_error_page": RUNTIME_STATE["on_error_page"],
         "error_page_reloads": RUNTIME_STATE["error_page_reloads"],
         "unresponsive_reloads": RUNTIME_STATE["unresponsive_reloads"],
@@ -729,7 +778,10 @@ async def health_handler(request):
         "container_memory_limit_bytes": RUNTIME_STATE["container_memory_limit_bytes"],
         "chromium_rss_bytes": RUNTIME_STATE["chromium_rss_bytes"],
         "chromium_rss_peak_bytes": RUNTIME_STATE["chromium_rss_peak_bytes"],
-    })
+    }
+    if bearer_ok(request):
+        status["last_crash"] = RUNTIME_STATE["last_crash"]
+    return web.json_response(status)
 
 
 # The event loop keeps only weak references to tasks; holding them here stops

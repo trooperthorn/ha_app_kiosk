@@ -121,27 +121,44 @@ export WLR_BACKENDS=drm
 # docs/design.md.
 OPTIONS_FILE="${KIOSK_OPTIONS_FILE:-$DATA_DIR/options.json}"
 
-read_option() {
-    local key="$1"
-    local fallback="$2"
-    python3 - "$OPTIONS_FILE" "$key" "$fallback" <<'PYEOF'
+# Every scalar option is loaded into a shell variable (__kiosk_opt_<key>) by
+# one Python start, instead of one interpreter per read_option call. Values
+# are shlex-quoted, so eval only ever assigns literal strings. Booleans
+# become true/false; null, lists and objects are skipped, so read_option
+# returns its fallback for them, exactly as before.
+eval "$(python3 - "$OPTIONS_FILE" <<'PYEOF'
 import json
+import re
+import shlex
 import sys
 
-path, key, fallback = sys.argv[1:4]
 try:
-    with open(path, encoding="utf-8") as options_file:
-        value = json.load(options_file).get(key, fallback)
+    with open(sys.argv[1], encoding="utf-8") as options_file:
+        options = json.load(options_file)
 except Exception:
-    value = fallback
-
-if value is None:
-    value = fallback
-if isinstance(value, bool):
-    print("true" if value else "false")
-else:
-    print(value)
+    options = {}
+if not isinstance(options, dict):
+    options = {}
+for key, value in options.items():
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+        continue
+    if isinstance(value, bool):
+        value = "true" if value else "false"
+    elif isinstance(value, (str, int, float)):
+        value = str(value)
+    else:
+        continue
+    print(f"__kiosk_opt_{key}={shlex.quote(value)}")
 PYEOF
+)"
+
+read_option() {
+    local var="__kiosk_opt_$1"
+    if [ -n "${!var+set}" ]; then
+        printf '%s\n' "${!var}"
+    else
+        printf '%s\n' "$2"
+    fi
 }
 
 if python3 -m json.tool "$OPTIONS_FILE" >/dev/null 2>&1; then

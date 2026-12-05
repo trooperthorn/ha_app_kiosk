@@ -17,11 +17,29 @@ _URL_QUERY = re.compile(r'(https?://[^\s?#"\']*)[?#][^\s"\']*')
 _TOKEN_LIKE = re.compile(r'[A-Za-z0-9_\-.]{40,}')
 
 
+def cgroup_dir():
+    """This process's cgroup v2 directory under /sys/fs/cgroup.
+
+    In a container the cgroup namespace makes the group "/"; under systemd it
+    is the service's own cgroup, e.g. /system.slice/ha-kiosk.service, and the
+    root directory would describe the whole host instead.
+    """
+    group = '/'
+    try:
+        with open('/proc/self/cgroup', encoding='utf-8') as handle:
+            for line in handle:
+                if line.startswith('0::'):
+                    group = line.strip()[3:] or '/'
+    except OSError:
+        pass
+    return '/sys/fs/cgroup' + group.rstrip('/')
+
+
 def memory_events():
     """Only numeric cgroup counters; never log page content or credentials."""
     try:
-        return {key: int(value) for key, value in
-                (line.split() for line in Path('/sys/fs/cgroup/memory.events').read_text().splitlines())}
+        text = Path(cgroup_dir(), 'memory.events').read_text()
+        return {key: int(value) for key, value in (line.split() for line in text.splitlines())}
     except (OSError, ValueError):
         return {}
 
@@ -124,10 +142,16 @@ def latest_crash_dumps(directory=CRASH_DUMP_DIR, limit=3):
     return [(name, size) for _, name, size in found[:limit]]
 
 
-def _log_crash_dumps():
+# Pending delayed dump reports, held so they cannot be garbage-collected.
+_DUMP_REPORTS = set()
+
+
+async def _log_crash_dumps(delay=10):
     """Crashpad writes the minidump a moment after the target dies; name the
-    newest ones so a dump can be pulled from /data for symbolization."""
-    dumps = latest_crash_dumps()
+    newest ones so a dump can be pulled from /data for symbolization. The
+    directory walk runs in a thread so the event loop is never blocked."""
+    await asyncio.sleep(delay)
+    dumps = await asyncio.to_thread(latest_crash_dumps)
     if dumps:
         logging.error('Newest crashpad minidumps under %s: %s', CRASH_DUMP_DIR,
                       ', '.join(f'{name} ({size} bytes)' for name, size in dumps))
@@ -168,31 +192,36 @@ async def process_census(state, interval=CENSUS_INTERVAL):
     """
     previous = None
     failures = 0
-    while True:
-        try:
-            async with ClientSession(timeout=ClientTimeout(total=15, sock_connect=5)) as session:
-                async with session.get('http://127.0.0.1:9222/json/version',
-                                       timeout=ClientTimeout(total=5)) as response:
-                    response.raise_for_status()
-                    info = await response.json()
-                current = await take_census(session, info['webSocketDebuggerUrl'])
-            failures = 0
-            line = describe_census(previous, current)
-            if line:
-                logging.info(line)
-            state['process_census'] = {
-                'processes': len(current['processes']),
-                'targets': len(current['targets']),
-            }
-            previous = current
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            failures += 1
-            previous = None
-            if failures == 3 or failures % 60 == 0:
-                logging.warning('Process census unavailable (%s).', type(error).__name__)
-        await asyncio.sleep(interval)
+    # One session for the life of the census rather than a new one a minute.
+    async with ClientSession(timeout=ClientTimeout(total=15, sock_connect=5)) as session:
+        while True:
+            previous, failures = await _census_step(session, state, previous, failures)
+            await asyncio.sleep(interval)
+
+
+async def _census_step(session, state, previous, failures):
+    """One census round; returns the new (previous, failures)."""
+    try:
+        async with session.get('http://127.0.0.1:9222/json/version',
+                               timeout=ClientTimeout(total=5)) as response:
+            response.raise_for_status()
+            info = await response.json()
+        current = await take_census(session, info['webSocketDebuggerUrl'])
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        failures += 1
+        if failures == 3 or failures % 60 == 0:
+            logging.warning('Process census unavailable (%s).', type(error).__name__)
+        return None, failures
+    line = describe_census(previous, current)
+    if line:
+        logging.info(line)
+    state['process_census'] = {
+        'processes': len(current['processes']),
+        'targets': len(current['targets']),
+    }
+    return current, 0
 
 
 async def watch_crashes(state):
@@ -279,7 +308,9 @@ async def watch_crashes(state):
                             recent = list(page_errors.get(target_id, ()))
                             logging.error('Page errors before the crash (oldest first): %s',
                                           ' | '.join(recent) if recent else 'none')
-                            asyncio.get_running_loop().call_later(10, _log_crash_dumps)
+                            report = asyncio.create_task(_log_crash_dumps())
+                            _DUMP_REPORTS.add(report)
+                            report.add_done_callback(_DUMP_REPORTS.discard)
                             # A crashed target keeps its id through a reload; re-attach then.
                             for session_id, attached in list(sessions.items()):
                                 if attached == target_id:
