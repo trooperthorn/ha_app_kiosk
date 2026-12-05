@@ -38,5 +38,24 @@ ProtectHome=yes
 ProtectSystem=full
 ReadWritePaths=/etc/ha-kiosk /etc/chromium /etc/chromium-browser /etc/opt/chrome
 
+# Kernel and host surfaces the kiosk never needs. Each of these leaves /dev,
+# /sys (udevadm trigger writes uevent files there), user namespaces
+# (Chromium's sandbox) and writable-executable memory (V8's JIT) alone.
+# Deliberately absent, because they would break the kiosk: PrivateDevices,
+# DeviceAllow and ProtectClock (restrict /dev/dri and /dev/input),
+# ProtectKernelTunables (makes /sys read-only), RestrictNamespaces,
+# MemoryDenyWriteExecute, NoNewPrivileges (blocks Chromium's setuid sandbox
+# fallback) and a CapabilityBoundingSet (unverified against Chromium's
+# namespace sandbox on hardware). See pi/README.md.
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
 [Install]
 WantedBy=multi-user.target

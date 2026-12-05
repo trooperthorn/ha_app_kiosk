@@ -121,27 +121,44 @@ export WLR_BACKENDS=drm
 # docs/design.md.
 OPTIONS_FILE="${KIOSK_OPTIONS_FILE:-$DATA_DIR/options.json}"
 
-read_option() {
-    local key="$1"
-    local fallback="$2"
-    python3 - "$OPTIONS_FILE" "$key" "$fallback" <<'PYEOF'
+# Every scalar option is loaded into a shell variable (__kiosk_opt_<key>) by
+# one Python start, instead of one interpreter per read_option call. Values
+# are shlex-quoted, so eval only ever assigns literal strings. Booleans
+# become true/false; null, lists and objects are skipped, so read_option
+# returns its fallback for them, exactly as before.
+eval "$(python3 - "$OPTIONS_FILE" <<'PYEOF'
 import json
+import re
+import shlex
 import sys
 
-path, key, fallback = sys.argv[1:4]
 try:
-    with open(path, encoding="utf-8") as options_file:
-        value = json.load(options_file).get(key, fallback)
+    with open(sys.argv[1], encoding="utf-8") as options_file:
+        options = json.load(options_file)
 except Exception:
-    value = fallback
-
-if value is None:
-    value = fallback
-if isinstance(value, bool):
-    print("true" if value else "false")
-else:
-    print(value)
+    options = {}
+if not isinstance(options, dict):
+    options = {}
+for key, value in options.items():
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+        continue
+    if isinstance(value, bool):
+        value = "true" if value else "false"
+    elif isinstance(value, (str, int, float)):
+        value = str(value)
+    else:
+        continue
+    print(f"__kiosk_opt_{key}={shlex.quote(value)}")
 PYEOF
+)"
+
+read_option() {
+    local var="__kiosk_opt_$1"
+    if [ -n "${!var+set}" ]; then
+        printf '%s\n' "${!var}"
+    else
+        printf '%s\n' "$2"
+    fi
 }
 
 if python3 -m json.tool "$OPTIONS_FILE" >/dev/null 2>&1; then
@@ -297,6 +314,35 @@ if [ "$KIOSK_PLATFORM" != "haos" ] && command -v udevadm >/dev/null 2>&1; then
     fi
 fi
 
+# Chromium's DevTools port (127.0.0.1:9222) gives whoever reaches it full
+# control of the logged-in dashboard, including Home Assistant's tokens. In
+# the container only this app shares that loopback; on a standalone host
+# every local account and service does. Allow only root and the kiosk user
+# (the control API, which runs as kiosk) to connect, and refuse to start the
+# browser without that rule; see docs/security.md.
+if [ "$KIOSK_PLATFORM" != "haos" ]; then
+    kiosk_uid=$(id -u kiosk)
+    if ! command -v nft >/dev/null 2>&1; then
+        bashio::log.fatal "nft (package nftables) is missing, so Chromium's DevTools port cannot be limited to the kiosk user. Re-run pi/install.sh to install it."
+        exit 1
+    fi
+    if ! nft -f - <<NFTEOF
+table inet ha_kiosk_cdp
+delete table inet ha_kiosk_cdp
+table inet ha_kiosk_cdp {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        oifname "lo" tcp dport 9222 meta skuid != { 0, ${kiosk_uid} } reject with tcp reset
+    }
+}
+NFTEOF
+    then
+        bashio::log.fatal "Could not install the nftables rule that limits Chromium's DevTools port to the kiosk user; not starting the browser."
+        exit 1
+    fi
+    bashio::log.info "DevTools port 9222 limited to root and the kiosk user (nftables table inet ha_kiosk_cdp)."
+fi
+
 # Wait for Home Assistant to serve HTTP before launching the browser
 # (boot ordering); see docs/design.md.
 ha_wait=0
@@ -343,7 +389,9 @@ wait_for_wayland_socket() {
     export WAYLAND_DISPLAY="$wl_display"
     if [ "$SCREEN_TIMEOUT" -gt 0 ] 2>/dev/null; then
         bashio::log.info "Setting screen timeout to ${SCREEN_TIMEOUT} seconds on ${ACTIVE_OUTPUT}..."
-        exec swayidle -w \
+        # As the kiosk user, like the control API that may later replace it
+        # with `killall swayidle`; a root swayidle could not be stopped there.
+        exec python3 "$APP_DIR/prepare_runtime.py" launch swayidle -w \
             timeout "$SCREEN_TIMEOUT" "wlr-randr --output $ACTIVE_OUTPUT --off" \
             resume "wlr-randr --output $ACTIVE_OUTPUT --on"
     else
@@ -353,6 +401,8 @@ wait_for_wayland_socket() {
 
 # REST API server. It must inherit the compositor's WAYLAND_DISPLAY or all
 # wlr-randr/wtype endpoints fail even though the HTTP server itself is up.
+# It starts as root only to read the root-only options file (and an optional
+# TLS key), then drops to the kiosk user before serving; see rest_server.run.
 export KIOSK_OUTPUT="$ACTIVE_OUTPUT"
 (
     wl_display=$(wait_for_wayland_socket) || {

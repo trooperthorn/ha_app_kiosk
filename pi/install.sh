@@ -52,6 +52,9 @@ if [ "$MODE" = uninstall ]; then
     run rm -f "$UNIT"
     run rm -rf "$PREFIX"
     run rm -f "${POLICY_DIRS[@]/%//kiosk-security.json}"
+    if command -v nft >/dev/null 2>&1; then
+        run nft delete table inet ha_kiosk_cdp 2>/dev/null || true
+    fi
     run systemctl daemon-reload
     echo "The distribution's seatd.service was disabled at install time and is left disabled."
     exit 0
@@ -72,10 +75,12 @@ fi
 # psmisc supplies killall, which the watchdog uses to stop Cage.
 # libnss3-tools supplies certutil for the self-signed certificate option.
 # dbus-daemon supplies dbus-run-session.
+# nftables supplies nft, which run.sh uses to limit Chromium's DevTools port
+# to the kiosk user; run.sh refuses to start the browser without it.
 PACKAGES=(
     cage "$CHROMIUM_PKG" seatd xwayland wlr-randr wtype swayidle
     python3 python3-aiohttp curl openssl libnss3-tools dbus-daemon psmisc
-    tzdata fontconfig fonts-noto-core fonts-noto-color-emoji
+    nftables tzdata fontconfig fonts-noto-core fonts-noto-color-emoji
 )
 run apt-get update
 run apt-get install -y --no-install-recommends "${PACKAGES[@]}"
