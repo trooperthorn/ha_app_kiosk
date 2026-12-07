@@ -46,6 +46,20 @@
   directory walk runs off the event loop; the freeze watcher polls
   `wlr-randr` every 5 seconds instead of 2; `run.sh` reads all options in
   one Python start instead of one per option.
+- Performance: the watchdog's display probe, which runs on the dashboard's
+  own main thread every 30 seconds, stops at the first visible content
+  instead of calling `getComputedStyle` and `getBoundingClientRect` on every
+  element. On a 9,000-element dashboard with nested shadow roots the walk
+  went from about 31 ms per check to under 0.1 ms, with identical answers on
+  every test page.
+- Performance: with `screen_timeout` at 0 the freeze watcher polls once and
+  then idles until an API display command could blank the output, instead
+  of starting `wlr-randr` every 5 seconds (about 17,000 processes a day).
+- Performance: the memory reporter samples `/proc` in a thread, reading
+  each process's `comm` and only Chromium's `statm` instead of every
+  process's full `status` file.
+- Image: `py3-pip` is a build-only dependency removed in the same layer, so
+  pip and its vendored packages are no longer in the image.
 
 - Fix: with `lock_navigation` on (the default), a dashboard card that embeds
   another site in an iframe, such as `https://web.weatherwise.app`, showed

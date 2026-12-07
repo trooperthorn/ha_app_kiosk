@@ -291,6 +291,14 @@ know about `rest_server.py`; polling the one thing they all change
 (the output's actual power state) catches all three without needing a
 callback into every blanking mechanism.
 
+When `screen_timeout` is 0 (run.sh exports it as `KIOSK_SCREEN_TIMEOUT`)
+only the API can blank the output, so after its first poll the watcher
+idles instead of starting `wlr-randr` every five seconds. `display_off`,
+`display_on` with a positive `timeout`, and `wlr_randr` wake it, and it
+polls from then on. If the variable is missing or unreadable it polls as
+before. Running `wlr-randr` by hand inside the app is the one path it does
+not see while idle.
+
 A frozen page stops rendering and pauses its JS timers, which is what
 turns idle-behind-a-blanked-output from full CPU/GPU load into near zero
 -- the same effect Kiosk Satellite's screensaver-pause measures on

@@ -37,6 +37,7 @@ ERROR_PAGE_PREFIX = "chrome-error://"
 ERROR_PAGE_LOG_EVERY = 10
 
 START_TIME = time.monotonic()
+PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
 
 # Set by display_freeze_watcher, read by chromium_watchdog and health_handler;
 # see docs/operations.md.
@@ -61,6 +62,25 @@ CDP_LOCK = asyncio.Lock()
 
 # wlr-randr has no wildcard support; run.sh exports the real connector name.
 KIOSK_OUTPUT = os.environ.get("KIOSK_OUTPUT", "")
+
+
+def _static_blanking_possible() -> bool:
+    """True when run.sh's own swayidle can blank the output at any time.
+
+    run.sh exports screen_timeout as KIOSK_SCREEN_TIMEOUT. If it is absent or
+    unreadable the answer is unknown, so assume blanking is possible and keep
+    polling, which is the old behavior.
+    """
+    try:
+        return int(os.environ["KIOSK_SCREEN_TIMEOUT"]) > 0
+    except (KeyError, ValueError):
+        return True
+
+
+# Whether anything can blank the output, and the event that wakes an idle
+# freeze watcher when an API command makes it possible; see
+# display_freeze_watcher.
+BLANKING: Dict[str, Any] = {"possible": _static_blanking_possible(), "wake": asyncio.Event()}
 
 # The fully assembled dashboard URL (ha_url + ha_dashboard) exported by run.sh.
 KIOSK_URL = os.environ.get("KIOSK_URL", "")
@@ -212,24 +232,23 @@ def chromium_rss() -> tuple:
     so this over-reports somewhat. It is a trend line for "is memory
     climbing between restarts", not an accounting figure.
     """
+    # comm is the same name status reports, but the kernel renders one short
+    # line for it instead of the whole status file, and statm's second field
+    # is the same RSS as status's VmRSS, in pages. Only Chromium's own
+    # processes get the second read.
     total = 0
     count = 0
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue
         try:
-            with open(f"/proc/{entry}/status", encoding="utf-8") as handle:
-                name = ""
-                for line in handle:
-                    if line.startswith("Name:"):
-                        name = line.split(":", 1)[1].strip()
-                        if not name.startswith("chrom"):
-                            break
-                    elif line.startswith("VmRSS:") and name.startswith("chrom"):
-                        total += int(line.split()[1]) * 1024
-                        count += 1
-                        break
-        except (OSError, ValueError):
+            with open(f"/proc/{entry}/comm", "rb") as handle:
+                if not handle.read(5).startswith(b"chrom"):
+                    continue
+            with open(f"/proc/{entry}/statm", "rb") as handle:
+                total += int(handle.read().split()[1]) * PAGE_SIZE
+            count += 1
+        except (OSError, ValueError, IndexError):
             continue
     return (total, count) if count else (None, 0)
 
@@ -246,8 +265,10 @@ async def memory_reporter():
     docs/operations.md.
     """
     while True:
-        used, limit = container_memory()
-        rss, procs = chromium_rss()
+        # A /proc walk over every process; run it in a thread so it never
+        # delays an API request or a CDP round trip on the event loop.
+        used, limit = await asyncio.to_thread(container_memory)
+        rss, procs = await asyncio.to_thread(chromium_rss)
         RUNTIME_STATE["container_memory_bytes"] = used
         RUNTIME_STATE["container_memory_limit_bytes"] = limit
         RUNTIME_STATE["chromium_rss_bytes"] = rss
@@ -391,27 +412,35 @@ async def report_browser_timezone():
 
 # Require a rendered surface and animation progress, not merely a live JS VM.
 # Walk open shadow roots because Home Assistant renders its UI inside them.
+# The walk runs on the dashboard's own main thread every watchdog cycle, and
+# getComputedStyle/getBoundingClientRect force style and layout, so it stops
+# at the first visible content instead of visiting the whole tree: on a
+# healthy dashboard that is a handful of elements, not thousands. Skipped
+# subtrees and the answer are unchanged.
 DISPLAY_PROBE = r"""new Promise(resolve => {
   requestAnimationFrame(() => requestAnimationFrame(() => {
-    let content = false;
+    const SKIP = new Set(['HEAD','SCRIPT','STYLE','TEMPLATE','NOSCRIPT']);
+    const MEDIA = new Set(['CANVAS','VIDEO','IMG','SVG','INPUT','BUTTON']);
     function scan(root) {
       for (const el of root.children || []) {
-        if (['HEAD','SCRIPT','STYLE','TEMPLATE','NOSCRIPT'].includes(el.tagName)) continue;
+        if (SKIP.has(el.tagName)) continue;
         const style = getComputedStyle(el);
         if (style.display === 'none' || style.visibility === 'hidden' ||
             Number(style.opacity) === 0) continue;
         const r = el.getBoundingClientRect();
         const visible = r.width > 0 && r.height > 0 && r.bottom > 0 &&
           r.right > 0 && r.top < innerHeight && r.left < innerWidth;
-        const text = [...el.childNodes].some(n =>
-          n.nodeType === Node.TEXT_NODE && n.textContent.trim());
-        if (visible && (text || ['CANVAS','VIDEO','IMG','SVG','INPUT','BUTTON'].includes(el.tagName)))
-          content = true;
-        if (el.shadowRoot) scan(el.shadowRoot);
-        scan(el);
+        if (visible) {
+          if (MEDIA.has(el.tagName)) return true;
+          for (const n of el.childNodes)
+            if (n.nodeType === Node.TEXT_NODE && n.textContent.trim()) return true;
+        }
+        if (el.shadowRoot && scan(el.shadowRoot)) return true;
+        if (scan(el)) return true;
       }
+      return false;
     }
-    if (document.body) scan(document.documentElement);
+    const content = document.body ? scan(document.documentElement) : false;
     resolve({uri: document.documentURI, visible: content,
       ready: document.readyState !== 'loading'});
   }));
@@ -501,24 +530,46 @@ async def display_freeze_watcher():
         return
 
     while True:
-        is_on = await query_display_on()
-        if is_on is not None:
-            RUNTIME_STATE["display_on"] = is_on
-            should_freeze = not is_on
-            if should_freeze != RUNTIME_STATE["display_frozen"]:
-                state = "frozen" if should_freeze else "active"
-                result = await cdp_page_command(
-                    "Page.setWebLifecycleState", {"state": state}, log_failure=False
-                )
-                if result["success"]:
-                    RUNTIME_STATE["display_frozen"] = should_freeze
-                    logging.info(
-                        "Freeze watcher: output %s -> page %s",
-                        "off" if should_freeze else "on",
-                        state,
-                    )
-
+        await _freeze_poll()
+        # With no static swayidle and no blanking API call yet, nothing can
+        # turn the output off, so polling would only spawn wlr-randr for
+        # nothing. Sleep until an API command that can blank it wakes us.
+        if (not BLANKING["possible"] and RUNTIME_STATE["display_on"] is True
+                and not RUNTIME_STATE["display_frozen"]):
+            logging.info("Freeze watcher idle: screen_timeout is 0 and no API "
+                         "display command has run, so nothing can blank the output.")
+            await BLANKING["wake"].wait()
+            logging.info("Freeze watcher polling: a display command may blank the output.")
+            continue
         await asyncio.sleep(DISPLAY_POLL_INTERVAL)
+
+
+def note_blanking_possible():
+    """Record that the output may now be blanked and wake the freeze watcher."""
+    BLANKING["possible"] = True
+    BLANKING["wake"].set()
+
+
+async def _freeze_poll():
+    """Read the output's power state once and freeze or thaw the page to match."""
+    is_on = await query_display_on()
+    if is_on is None:
+        return
+    RUNTIME_STATE["display_on"] = is_on
+    should_freeze = not is_on
+    if should_freeze == RUNTIME_STATE["display_frozen"]:
+        return
+    state = "frozen" if should_freeze else "active"
+    result = await cdp_page_command(
+        "Page.setWebLifecycleState", {"state": state}, log_failure=False
+    )
+    if result["success"]:
+        RUNTIME_STATE["display_frozen"] = should_freeze
+        logging.info(
+            "Freeze watcher: output %s -> page %s",
+            "off" if should_freeze else "on",
+            state,
+        )
 
 
 async def dashboard_return_watcher():
@@ -633,6 +684,7 @@ async def handle_display_on(data: Payload) -> Dict[str, Any]:
         cmds += [["killall", "swayidle"]]
         log_msg = " Screen timeout disabled"
     else:
+        note_blanking_possible()
         t = str(blank_timeout)
         cmds += [
             ["killall", "swayidle"],
@@ -659,6 +711,7 @@ async def handle_display_off(data: Payload) -> Dict[str, Any]:
     """Force display off immediately using Wayland."""
     if not KIOSK_OUTPUT:
         return {"success": False, "error": "KIOSK_OUTPUT is not set -- cannot target an output."}
+    note_blanking_possible()
     result = await execute_command(["wlr-randr", "--output", KIOSK_OUTPUT, "--off"],
                                     timeout=SHORT_TIMEOUT, log_prefix="display_off")
     return {"success": result["success"]}
@@ -669,6 +722,8 @@ async def handle_display_off(data: Payload) -> Dict[str, Any]:
 async def handle_wlr_randr(data: Payload) -> Dict[str, Any]:
     """Run wlr-randr with whitelisted flags only; see docs/security.md."""
     args_list = wlr_randr_arguments(data["args"])
+    # --off and --toggle blank directly; any reconfiguration may, so wake.
+    note_blanking_possible()
     result = await execute_command(["wlr-randr"] + args_list, timeout=SHORT_TIMEOUT, log_prefix="wlr_randr")
     return {"success": result["success"], "result": result}
 

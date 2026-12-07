@@ -51,8 +51,7 @@ RUN apk add --no-cache \
     tzdata \
     nss-tools \
     openssl \
-    python3 \
-    py3-pip
+    python3
 
 # intel-media-driver supplies iHD_drv_video.so for Intel Broadwell (Gen8)
 # and newer GPUs, including the UHD 620 in Kaby Lake R hosts. Alpine
@@ -62,9 +61,12 @@ RUN if [ "${BUILD_ARCH}" = "amd64" ]; then \
     fi
 
 # aiohttp via pip, not the py3-aiohttp apk package: Alpine's packaged version
-# lags behind aiohttp's own fixed releases (see docs/security.md). py3-pip
-# is already installed above.
-RUN pip install --no-cache-dir --break-system-packages aiohttp==3.14.4
+# lags behind aiohttp's own fixed releases (see docs/security.md). pip is a
+# build-only dependency, added and removed in this one layer so neither it
+# nor its vendored packages ship in the image or its scan results.
+RUN apk add --no-cache --virtual .pip-build-deps py3-pip \
+    && pip install --no-cache-dir --break-system-packages aiohttp==3.14.4 \
+    && apk del .pip-build-deps
 
 # The base image includes tempio, unused by this app and its init scripts.
 # Removing it removes its vulnerable embedded Go dependencies instead of hiding findings.
