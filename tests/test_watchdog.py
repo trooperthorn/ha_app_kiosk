@@ -33,7 +33,7 @@ class WatchdogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ns['display_health_probe'].await_count, 4)
         ns['cdp_page_command'].assert_awaited_once()
         ns['execute_command'].assert_awaited_once_with(
-            ['killall', 'cage'], log_prefix='watchdog', allow_command=True)
+            ['killall', 'cage'], log_prefix='watchdog')
 
     async def test_recorded_crash_restarts_without_accepting_live_renderer(self):
         ns = watchdog_namespace()

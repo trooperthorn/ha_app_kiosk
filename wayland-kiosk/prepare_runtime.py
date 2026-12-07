@@ -21,21 +21,45 @@ def kiosk_environment():
     return {k: v for k, v in os.environ.items() if k.startswith('KIOSK_')}
 
 
+def own_directory(path, uid, gid, mode=0o700):
+    """chown and chmod one directory through a descriptor, never a symlink.
+
+    O_NOFOLLOW makes the open fail on a symlink, and the change is applied to
+    the directory that was opened, so swapping the path for a link between a
+    check and the chown cannot redirect root's write.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as error:
+        raise ValueError(f'Refusing {path}: not a plain directory ({error.strerror})') from error
+    try:
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def chown_tree(base, uid, gid):
+    """Give everything under base to uid:gid without following any link.
+
+    os.fwalk keeps a descriptor for each directory and lchown-style calls are
+    made relative to it, so a directory replaced by a symlink mid-walk is not
+    traversed.
+    """
+    for _, dirs, files, dir_fd in os.fwalk(base, follow_symlinks=False):
+        for name in dirs + files:
+            os.chown(name, uid, gid, dir_fd=dir_fd, follow_symlinks=False)
+
+
 def prepare():
     options = validate_options(load_options())
     OPTIONS_FILE.chmod(0o600)
     user = pwd.getpwnam('kiosk')
     for path in (HOME, PROFILE, Path('/tmp/xdg')):
         path.mkdir(parents=True, exist_ok=True)
-        # Never follow profile symlinks as root during migration.
-        if path.is_symlink():
-            raise ValueError(f'Refusing symlink at {path}')
-        os.chown(path, user.pw_uid, user.pw_gid)
-        path.chmod(0o700)
+        own_directory(path, user.pw_uid, user.pw_gid)
     for base in (HOME, PROFILE):
-        for directory, dirs, files in os.walk(base, followlinks=False):
-            for name in dirs + files:
-                os.chown(Path(directory) / name, user.pw_uid, user.pw_gid, follow_symlinks=False)
+        chown_tree(base, user.pw_uid, user.pw_gid)
 
     # Configure trust as the browser user, not as root over writable paths.
     result = subprocess.run(
@@ -81,6 +105,21 @@ def trust():
         subprocess.run(['certutil', '-A', '-d', f'sql:{db}', '-n', 'kiosk-local', '-t', 'C,,', '-i', str(cert)], check=True)
 
 
+def drop_privileges(groups=()):
+    """Become the kiosk user permanently, keeping only the given extra groups.
+
+    Must be called as root. Verifies afterwards that no root uid or gid is
+    left in the real, effective or saved set, so a failed drop never runs on.
+    """
+    user = pwd.getpwnam('kiosk')
+    os.setgroups(sorted({user.pw_gid, *groups}))
+    os.setgid(user.pw_gid)
+    os.setuid(user.pw_uid)
+    if 0 in os.getresuid() or 0 in os.getresgid():
+        raise RuntimeError('Privilege drop to kiosk did not take effect')
+    return user
+
+
 def launch(command):
     user = pwd.getpwnam('kiosk')
     options = load_options()
@@ -99,6 +138,9 @@ def launch(command):
     env = {k: v for k, v in os.environ.items() if k.startswith('KIOSK_') or k in {
         'PATH', 'TZ', 'XDG_RUNTIME_DIR', 'LIBSEAT_BACKEND', 'SEATD_SOCK',
         'SEATD_VTBOUND', 'WLR_BACKENDS', 'WLR_DRM_NO_ATOMIC', 'CAGE_TOUCH_OUTPUT', 'CHROME_DESKTOP',
+        # Set only for helpers started after the compositor (swayidle), which
+        # must reach Cage's socket; Cage sets its own for the browser.
+        'WAYLAND_DISPLAY',
     }}
     env.update(HOME=str(HOME), USER='kiosk', LOGNAME='kiosk',
                PYTHONDONTWRITEBYTECODE='1', FONTCONFIG_PATH='/etc/fonts', FONTCONFIG_FILE='/etc/fonts/fonts.conf',
@@ -107,9 +149,7 @@ def launch(command):
         env.update({k: v for k, v in os.environ.items() if k.startswith('PULSE_')})
     else:
         env['PULSE_SERVER'] = 'unix:/tmp/kiosk-audio-disabled'
-    os.setgroups(sorted(groups))
-    os.setgid(user.pw_gid)
-    os.setuid(user.pw_uid)
+    drop_privileges(groups)
     os.execvpe(command[0], command, env)
 
 

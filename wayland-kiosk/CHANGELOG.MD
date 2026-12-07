@@ -2,6 +2,51 @@
 
 ## Unreleased
 
+- Security: the control API and watchdog now drop from root to the `kiosk`
+  user after reading the root-only options file, before opening a socket.
+  A bug in the network-facing server can no longer act as root (in the
+  container, or on the host with the Raspberry Pi service). The static
+  screen-timeout `swayidle` also runs as `kiosk`, so `display_on`'s
+  `timeout` can still replace it.
+- Security (Raspberry Pi): Chromium's DevTools port is limited to root and
+  the `kiosk` user with an nftables rule loaded on every start; the browser
+  does not start without it. Before this, any local account or service on
+  the Pi could take over the logged-in dashboard. `install.sh` now installs
+  `nftables`; re-run it when updating.
+- Security (Raspberry Pi), behavior change: the control API listens on
+  `127.0.0.1` unless `KIOSK_API_BIND` names an address, and can serve HTTPS
+  with `KIOSK_API_TLS_CERT` and `KIOSK_API_TLS_KEY`. A plain-HTTP API on a
+  network address logs a warning. Pi installs that call the API from Home
+  Assistant must set `KIOSK_API_BIND`; see pi/README.md. The Home Assistant
+  OS app is unchanged.
+- Fix: background watchers (watchdog, freeze watcher, crash monitor, memory
+  reporter and others) are now held for the life of the service and
+  restarted 30 seconds after an unexpected exception, which is logged with
+  its traceback. Before, a task could be garbage-collected or die without a
+  log line, leaving the kiosk without self-healing.
+- Security: the control API validates its inputs before running anything.
+  `display_on`'s `timeout` must be whole seconds from 0 to 86400 (a string
+  used to return a 500, `true` started swayidle, a negative number was
+  silently accepted). `wlr_randr` accepts only a fixed list of `wlr-randr`
+  flags with plain-token values, in a string of at most 256 characters.
+- Security: unauthenticated `GET /api/health` no longer returns
+  `last_crash` (it names the page that died); send the API token to get it.
+- Security: root's ownership setup of the browser home and profile now
+  works through directory descriptors (`O_NOFOLLOW`, `fchown`, `os.fwalk`),
+  so swapping a path for a symlink mid-setup cannot redirect it.
+- Security (Raspberry Pi): `ha-kiosk.service` adds `ProtectKernelModules`,
+  `ProtectKernelLogs`, `ProtectControlGroups`, `ProtectHostname`,
+  `LockPersonality`, `RestrictSUIDSGID`, `RestrictRealtime`,
+  `SystemCallArchitectures=native` and `RestrictAddressFamilies`.
+- Fix (Raspberry Pi): `memory.events` in crash and watchdog diagnostics is
+  read from the service's own cgroup instead of the host's root cgroup.
+- Performance: DevTools calls share one HTTP client instead of a new
+  session (and a thread for a blocking `urllib` call) each time; the process
+  census keeps one session instead of opening one a minute; the crash-dump
+  directory walk runs off the event loop; the freeze watcher polls
+  `wlr-randr` every 5 seconds instead of 2; `run.sh` reads all options in
+  one Python start instead of one per option.
+
 - Fix: with `lock_navigation` on (the default), a dashboard card that embeds
   another site in an iframe, such as `https://web.weatherwise.app`, showed
   Chromium's blocked page in the frame, because the managed policy allowed

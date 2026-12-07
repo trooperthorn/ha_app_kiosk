@@ -248,16 +248,20 @@ at port 8034 (no published host port) and accepts a single POST
 `/api` endpoint with a `command` field selecting one of:
 
 - `display_on` -- turns the output on via `wlr-randr`; an optional
-  `timeout` argument (re)configures or disables the `swayidle` blanking
-  timer.
+  `timeout` argument, whole seconds from 0 (disable) to 86400, (re)configures
+  or disables the `swayidle` blanking timer. Anything else is rejected.
 - `display_off` -- turns the output off via `wlr-randr`.
 - `refresh_browser` -- reloads the current page via CDP `Page.reload`.
 - `launch_url` -- navigates to a URL (or the dashboard address if none is
   given) via CDP `Page.navigate`. While `lock_navigation` is on it accepts
   only the Home Assistant origin; `allowed_origins` does not widen it.
 - `is_display_on` -- reports whether `wlr-randr` shows the output enabled.
-- `wlr_randr` -- runs an arbitrary whitelisted `wlr-randr` invocation with
-  caller-supplied arguments (see `docs/security.md` for the whitelist).
+- `wlr_randr` -- runs `wlr-randr` with caller-supplied arguments (a string
+  of at most 256 characters) limited to the flags `--output --on --off
+  --toggle --mode --custom-mode --preferred --pos --transform --scale
+  --adaptive-sync --json`, each value a plain token such as `HDMI-A-1`,
+  `1920x1080@60Hz`, `0,0` or `1.5`. Anything else is rejected before
+  `wlr-randr` runs.
 - `screenshot` -- captures the current Chromium frame via CDP
   `Page.captureScreenshot` and returns it as a base64-encoded PNG in the
   JSON response (`{"format": "png", "data": "..."}`), rather than as a
@@ -268,12 +272,14 @@ A separate unauthenticated `GET /api/health` route reports
 `app_uptime_seconds`, `display_on`, `display_frozen`, and
 `chromium_responsive` for external monitoring that cannot do a token
 exchange; see `docs/security.md` for why this one route skips the check.
+It reports counters only; `last_crash`, which names the page that died, is
+added only when the request carries the API token.
 
 See `docs/security.md` for the authentication and network-exposure model.
 
 ## Freezing Chromium while the output is blanked
 
-`display_freeze_watcher` in `rest_server.py` polls `wlr-randr` every two
+`display_freeze_watcher` in `rest_server.py` polls `wlr-randr` every five
 seconds and calls CDP `Page.setWebLifecycleState` to flip the page between
 `active` and `frozen` as the output's power state changes. Polling was
 chosen over hooking the transition points directly because the output can
