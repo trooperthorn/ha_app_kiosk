@@ -43,6 +43,67 @@ verify the installed profile; a score is not proof against vulnerabilities.
 Source: https://github.com/home-assistant/supervisor/blob/b44b4acbc21768765f70089c90d1a4d9daee5d48/supervisor/apps/utils.py
 Guidance: https://github.com/home-assistant/developers.home-assistant/blob/master/docs/apps/security.md
 
+## Supervisor 2026.12 reduced default capabilities
+
+Supervisor 2026.12 stops granting `NET_RAW`, `MKNOD`, `AUDIT_WRITE` and
+`SETFCAP` to app containers on new installations unless the app lists them
+in `privileged`, and applies that to all installations no later than
+2027.05 (developer blog, "Apps will lose four default Linux capabilities",
+2026-11-06). This app requests none of them and config.yaml is unchanged:
+the audit of 2026-12-03 found nothing that needs one. The rating stays at
+the expected 8/8; `AUDIT_WRITE`, `MKNOD` and `SETFCAP` do not affect it,
+and `NET_RAW` was never requested.
+
+The multicast plugin deprecation (developer blog, "The multicast plugin is
+being deprecated", 2026-11-17) does not apply. The app is on the internal
+network (`host_network: false`) but neither discovers nor announces
+anything over mDNS, SSDP or multicast. A `.local` name in `ha_url` is
+resolved by the DNS plugin, which the post says is unaffected.
+
+The main evidence is the AppArmor profile. Its top-level profile allows
+only `chown`, `dac_override`, `fowner`, `fsetid`, `setuid`, `setgid` and
+`kill` (apparmor.txt lines 16 to 22), so all four are already blocked for
+the root setup, seatd and Cage, and dropping them from the bounding set
+changes nothing for those processes.
+
+| Capability | Result | Evidence |
+| --- | --- | --- |
+| `NET_RAW` | Not needed | Neither profile allows `net_raw` or an `inet raw` or `packet` socket. `network netlink raw` (lines 15 and 86) is a netlink socket for address and device notifications, not a raw IP socket. No `SOCK_RAW`, `AF_PACKET`, ICMP or ping in the app's scripts or Python. |
+| `MKNOD` | Not needed | Device nodes for the selected `gpu_devices` and `input_devices` are created by the Supervisor, not in the container. No `mknod` anywhere in the app. `eudev` is installed but `udevd` is never started; `udevadm` runs only when `KIOSK_PLATFORM` is not `haos` (run.sh line 287), and it is not in the profile's exec rules. |
+| `AUDIT_WRITE` | Not needed | No `sshd`, PAM, `su` or `login`. The drop to uid 1000 is a direct `setgroups`, `setgid`, `setuid` in prepare_runtime.py (lines 110 to 112). |
+| `SETFCAP` | Not needed | No `setcap` in the Dockerfile and no `libcap-utils`; the packages added are Alpine's (Dockerfile lines 28 to 55, plus `intel-media-driver` on amd64) and a source-built Cage. |
+
+The Chromium child profile allows `sys_admin`, `sys_chroot`, `sys_ptrace`,
+`setuid` and `setgid` (lines 93 to 98). These apply inside Chromium's own
+user namespace sandbox, are not requested in config.yaml, and none of the
+four is among them, so the change does not affect the browser sandbox.
+
+Not verified. The audit read the source; it did not inspect the built
+image for file capabilities (a binary carrying `cap_net_raw+ep` fails to
+execute once `NET_RAW` is outside the bounding set). None is expected, and
+`getcap` is not in the image. The device test below settles it. It has not
+been run.
+
+Device test, from the 2026-11-06 post (Supervisor 2026.09.3 or newer, `ha`
+CLI 5.1.0 or newer):
+
+1. Turn on both flags, then confirm them with `ha supervisor info`:
+
+   ```shell
+   ha supervisor options \
+     --feature-flag app_drop_net_raw=true \
+     --feature-flag app_reduced_capabilities=true
+   ```
+
+2. Restart the app, so its container is recreated.
+3. In the container, run `grep CapBnd /proc/1/status`. Bits 13
+   (`NET_RAW`), 27 (`MKNOD`), 29 (`AUDIT_WRITE`) and 31 (`SETFCAP`) must be
+   clear. The app requests nothing in `privileged`, so the value should be
+   the post's `00000000000405fb`.
+4. Confirm the dashboard loads, touch and rotation work, and camera video
+   plays, and watch the app log for `Operation not permitted`.
+5. To go back, set both flags to `false` and restart the app.
+
 ## Networking and control
 
 Core is reached on the Supervisor bridge, normally http://homeassistant:8123.
