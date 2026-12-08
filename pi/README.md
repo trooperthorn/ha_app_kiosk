@@ -241,8 +241,10 @@ For the WeatherWise card, whose radar map is an iframe from
 ```
 
 Each entry is `scheme://host` or `scheme://host:port` and nothing more: no
-path, no wildcard. Data that a card fetches by script, such as the
-WeatherWise forecast, is not affected by the lock and needs no entry.
+path, no wildcard. An entry allows that host only, not its subdomains, so
+list every host the card shows in a frame. Data that a card fetches by
+script, such as the WeatherWise forecast, is not affected by the lock and
+needs no entry.
 
 If you are moving from the Home Assistant OS app, copy its
 `allowed_origins` list across. Nothing carries over automatically.

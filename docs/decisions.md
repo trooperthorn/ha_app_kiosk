@@ -241,7 +241,8 @@ the popup blocking and the `--block-new-web-contents` flag along with the
 allowlist. Chosen: a list of exact `scheme://host[:port]` origins, validated
 at startup with every bad entry named, applied only while the lock is on and
 validated even while it is off so a typo never waits for the lock to be
-turned back on.
+turned back on. The policy only matched host names exactly from 2026-12-07;
+see "Allowlist host names written with a leading dot" below.
 
 Rejected: letting `launch_url` load listed origins. The list exists so
 dashboard cards can embed a site, and the control API putting that site
@@ -289,3 +290,39 @@ reduced default capabilities". The device test has not been run.
 Revisit if the device test logs `Operation not permitted` from a call
 confirmed to need one of the four, or if a change adds a profile rule for
 one of them.
+
+## Allowlist host names written with a leading dot (2026-12-07)
+
+A review found that the policy did not do what the `allowed_origins` entry
+above chose. In Chromium's URL filter format (the Chrome Enterprise help
+article "URL filter format", and `FilterToComponents` in Chromium's
+`components/url_matcher/url_util.cc`), a host written without a leading dot
+matches the host and every subdomain of it, a leading dot limits the entry to
+that host alone, and an IP address never matches subdomains.
+`browser_policy.py` wrote `scheme://host[:port]`, so a listed origin and the
+Home Assistant origin each allowed all of their subdomains, which is the
+widening that entry rejected for wildcards. A real Chromium in the app image
+confirmed it: with the old policy, `sub.ha.test` and `sub.ok.test` loaded
+while only `ha.test` and `ok.test` were listed.
+
+Chosen: `browser_policy.py` writes every DNS host name as
+`scheme://.host[:port]`, the Home Assistant origin included, and
+`tests/browser_security_smoke.py` now asserts in a real Chromium that a
+subdomain of each is blocked. IP literals are written unchanged, because
+Chromium already matches an address exactly and the documented format gives
+no dotted form for one. Rejected: accepting a leading dot in the option, so
+users would type Chromium's syntax themselves. That would tie the option's
+format to one browser's filter syntax, let the same site mean two different
+things depending on how it was typed, and leave the Home Assistant origin,
+which nobody types into the list, still widened. The option keeps
+`scheme://host[:port]`, `security_config.py` still rejects an entry that
+starts with a dot, and the startup log still lists origins in the option's
+form.
+
+Not changed: Chromium reads an entry with no port as any port on that host,
+and normalization drops a scheme's default port, so `https://example.com`
+also allows `https://example.com:8443`. That stays on the listed host, so it
+was left as a documented limit (docs/operations.md, "A card shows a gray
+blocked frame") rather than changed in the same fix. Writing the default port
+explicitly would close it; it has not been tested against a real default-port
+server in CI.

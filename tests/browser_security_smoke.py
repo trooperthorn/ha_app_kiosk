@@ -88,7 +88,10 @@ with tempfile.TemporaryDirectory() as temp:
 # Navigation lockdown with allowed_origins, checked in the real browser: the
 # managed policy must let the HA origin and a listed origin load while any
 # other origin shows Chromium's blocked page. Plain HTTP on a loopback port
-# is enough because the policy matches on scheme, host and port.
+# is enough because the policy matches on scheme, host and port. Subdomains
+# are checked too, because Chromium's filter format lets a bare host name
+# match every subdomain unless the entry starts with a dot, and a listed IP
+# address shows that the undotted form still loads.
 class MarkerHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -107,7 +110,8 @@ def policy_browser(url):
     return run(['python3', '/app/prepare_runtime.py', 'launch',
         '/usr/lib/chromium/chromium', '--headless', '--disable-gpu', '--disable-gpu-shader-disk-cache', '--disable-software-rasterizer', '--use-gl=disabled',
         '--no-first-run', '--disable-dev-shm-usage',
-        '--host-resolver-rules=MAP ha.test 127.0.0.1, MAP ok.test 127.0.0.1, MAP bad.test 127.0.0.1',
+        '--host-resolver-rules=MAP ha.test 127.0.0.1, MAP ok.test 127.0.0.1, MAP bad.test 127.0.0.1, '
+        'MAP sub.ha.test 127.0.0.1, MAP sub.ok.test 127.0.0.1',
         '--user-data-dir=/data/chromium-profile', '--dump-dom', url]).stdout
 
 
@@ -119,15 +123,18 @@ try:
     port = server.server_port
     ha_url = f'http://ha.test:{port}'
     options = {'ha_url': ha_url, 'allow_http': True, 'lock_navigation': True,
-               'allowed_origins': [f'http://ok.test:{port}/']}
+               'allowed_origins': [f'http://ok.test:{port}/', f'http://127.0.0.1:{port}']}
     prepare(options)
     run(['python3', '/app/browser_policy.py', ha_url])
     policy = json.loads(POLICY_FILES[0].read_text())
-    assert policy['URLAllowlist'] == [ha_url, f'http://ok.test:{port}'], policy
+    assert policy['URLAllowlist'] == [f'http://.ha.test:{port}', f'http://.ok.test:{port}', f'http://127.0.0.1:{port}'], policy
     assert 'KIOSK_ORIGIN_REACHED' in policy_browser(ha_url + '/'), 'HA origin blocked'
     assert 'KIOSK_ORIGIN_REACHED' in policy_browser(f'http://ok.test:{port}/'), 'Allowed origin blocked'
+    assert 'KIOSK_ORIGIN_REACHED' in policy_browser(f'http://127.0.0.1:{port}/'), 'Allowed IP origin blocked'
     assert 'KIOSK_ORIGIN_REACHED' not in policy_browser(f'http://bad.test:{port}/'), 'Unlisted origin loaded'
-    print('PASS: lockdown allows the HA origin and allowed_origins and blocks every other origin')
+    assert 'KIOSK_ORIGIN_REACHED' not in policy_browser(f'http://sub.ha.test:{port}/'), 'Subdomain of the HA origin loaded'
+    assert 'KIOSK_ORIGIN_REACHED' not in policy_browser(f'http://sub.ok.test:{port}/'), 'Subdomain of an allowed origin loaded'
+    print('PASS: lockdown allows the HA origin and allowed_origins and blocks every other origin and subdomain')
 finally:
     server.shutdown()
     server.server_close()

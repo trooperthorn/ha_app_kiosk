@@ -197,12 +197,34 @@ To diagnose it:
 4. A startup failure that names `allowed_origins` means an entry is not an
    exact origin; the message names each rejected entry and the reason.
 
-Chromium's exact matching rules for a bare host in `URLAllowlist`, in
-particular whether a listed host also matches its subdomains, have not been
-verified against Chromium's source for this release. The entries are written
-as exact origins and `tests/browser_security_smoke.py` checks the HA origin,
-a listed origin and an unlisted origin in a real Chromium in CI. Treat any
-broader matching as unconfirmed until that is checked.
+How the policy entries are written, and why: in Chromium's URL filter format
+(the Chrome Enterprise help article "URL filter format", and
+`FilterToComponents` in Chromium's `components/url_matcher/url_util.cc`), a
+host written without a leading dot matches that host and every subdomain of
+it, a leading dot limits the entry to that host alone, and an IP address
+never matches subdomains. Through release 2026.12.06.1 the entries were
+written as `scheme://host[:port]`, so `https://web.weatherwise.app` also
+allowed `https://radar.web.weatherwise.app`, and the Home Assistant entry
+allowed every subdomain of the Home Assistant host; a real Chromium in the
+app image loaded both. `browser_policy.py` now writes every DNS host name as
+`scheme://.host[:port]`, the Home Assistant origin included, and writes IP
+literals unchanged because Chromium already matches them exactly. The dot is
+policy syntax only: the option, the validation and the startup log line all
+keep the `scheme://host[:port]` form. To check what a running kiosk applies,
+read `URLAllowlist` in `/etc/chromium/policies/managed/kiosk-security.json`
+inside the app container. `tests/browser_security_smoke.py` checks in a real
+Chromium in CI that the HA origin, a listed host name and a listed IP address
+load, and that an unlisted host and a subdomain of the HA host or of a listed
+host are blocked.
+
+One difference from a strict origin remains, and it was confirmed in the same
+real Chromium. Chromium reads an entry with no port as "any port on this
+host". Normalization drops a scheme's default port from an `allowed_origins`
+entry, and an `ha_url` written without a port has none, so
+`https://web.weatherwise.app` (or `https://web.weatherwise.app:443`) also
+allows `https://web.weatherwise.app:8443`. That widening stays on the listed
+host and does not reach other hosts or subdomains. An entry or `ha_url` with
+a non-default port is limited to that port.
 
 ## Time zone handling
 
