@@ -66,9 +66,11 @@ problem -- use both.
 startup the app writes a Chromium managed policy (`URLBlocklist: ["*"]` plus
 a `URLAllowlist` entry for the scheme, host and port of `ha_url`, and one for
 each entry of `allowed_origins`) into
-`/etc/chromium/policies/managed/kiosk-security.json`. With the default
-`ha_url`, only `http://homeassistant:8123` loads; a link to
-`home-assistant.io`, a `file://` URL, or a `chrome://` page is refused by
+`/etc/chromium/policies/managed/kiosk-security.json`. Host names are written
+with a leading dot (`http://.homeassistant:8123`), which is Chromium's syntax
+for "this host only"; without it a host would also match all of its
+subdomains. With the default `ha_url`, only `http://homeassistant:8123`
+loads; a link to `home-assistant.io`, a `file://` URL, or a `chrome://` page is refused by
 Chromium itself with a "Blocked Page" notice, and there is no address bar to
 type into. The same policy turns off popups, downloads, printing, incognito,
 the password manager, autofill, browser sign-in and sync, and Chromium is
@@ -137,6 +139,14 @@ to start with a message that names every bad entry. `http` origins are
 accepted only while `allow_http` is on. Case and default ports are
 normalized, duplicates are dropped, and an entry equal to the Home Assistant
 origin is redundant and ignored.
+
+Each entry allows that host only, not its subdomains: listing
+`https://web.weatherwise.app` does not allow
+`https://radar.web.weatherwise.app`, so list every host a card loads. The app
+adds the leading dot Chromium needs for that when it writes the policy, which
+is why you never type one yourself. IP addresses always match exactly. An
+entry without a port, or with the scheme's default port, allows any port on
+that host; docs/operations.md explains why.
 
 Two limits apply. First, an embedded site that redirects to another origin
 needs that origin listed too, because every origin in the frame's redirect
