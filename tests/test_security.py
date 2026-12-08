@@ -62,17 +62,40 @@ class ConfigurationTests(unittest.TestCase):
 class AllowedOriginsTests(unittest.TestCase):
     HA = 'http://ha.test:8123/lovelace'
 
+    # In Chromium's URL filter format a bare host name also matches every
+    # subdomain, and a leading dot restricts the entry to that host alone, so
+    # the policy writes every DNS host name with a dot in front of it.
     def test_default_allowlist_is_exactly_the_ha_origin(self):
         policy = policy_for({}, self.HA)
-        self.assertEqual(policy['URLAllowlist'], ['http://ha.test:8123'])
+        self.assertEqual(policy['URLAllowlist'], ['http://.ha.test:8123'])
         self.assertEqual(policy['URLBlocklist'], ['*'])
         policy = policy_for({'allowed_origins': []}, self.HA)
-        self.assertEqual(policy['URLAllowlist'], ['http://ha.test:8123'])
+        self.assertEqual(policy['URLAllowlist'], ['http://.ha.test:8123'])
 
     def test_entry_with_trailing_slash_is_added(self):
         policy = policy_for({'allowed_origins': ['https://web.weatherwise.app/']}, self.HA)
-        self.assertEqual(policy['URLAllowlist'], ['http://ha.test:8123', 'https://web.weatherwise.app'])
+        self.assertEqual(policy['URLAllowlist'], ['http://.ha.test:8123', 'https://.web.weatherwise.app'])
         self.assertEqual(policy['URLBlocklist'], ['*'])
+
+    def test_dns_hosts_do_not_allow_their_subdomains(self):
+        self.assertEqual(policy_for({}, 'http://homeassistant:8123')['URLAllowlist'], ['http://.homeassistant:8123'])
+        self.assertEqual(policy_for({}, 'https://HA.Example.test/')['URLAllowlist'], ['https://.ha.example.test'])
+        policy = policy_for({'allowed_origins': ['https://a.test:8443', 'http://b.test']}, self.HA)
+        self.assertEqual(policy['URLAllowlist'], ['http://.ha.test:8123', 'https://.a.test:8443', 'http://.b.test'])
+
+    def test_ip_literals_are_written_unchanged(self):
+        # Chromium already matches an IP address exactly, so it gets no dot.
+        self.assertEqual(policy_for({}, 'http://192.0.2.10:8123/')['URLAllowlist'], ['http://192.0.2.10:8123'])
+        self.assertEqual(policy_for({}, 'https://[2001:DB8::1]:8443/')['URLAllowlist'], ['https://[2001:db8::1]:8443'])
+        policy = policy_for({'allowed_origins': ['https://198.51.100.7', 'https://[2001:db8::2]:8443']}, self.HA)
+        self.assertEqual(policy['URLAllowlist'], ['http://.ha.test:8123', 'https://198.51.100.7', 'https://[2001:db8::2]:8443'])
+
+    def test_option_format_and_log_form_keep_no_dot(self):
+        # The leading dot is policy syntax only; users never type it, and the
+        # startup log line lists origins in the form the option uses.
+        self.assertEqual(normalize_allowed_origins(['https://web.weatherwise.app'], True), ['https://web.weatherwise.app'])
+        with self.assertRaises(ValueError):
+            normalize_allowed_origins(['https://.web.weatherwise.app'], True)
 
     def test_each_reject_case_names_the_entry(self):
         bad = [
@@ -120,7 +143,7 @@ class AllowedOriginsTests(unittest.TestCase):
     def test_ha_origin_is_deduplicated(self):
         self.assertEqual(normalize_allowed_origins(['http://ha.test:8123', 'https://x.test'], True, self.HA), ['https://x.test'])
         policy = policy_for({'allowed_origins': ['http://HA.test:8123/']}, self.HA)
-        self.assertEqual(policy['URLAllowlist'], ['http://ha.test:8123'])
+        self.assertEqual(policy['URLAllowlist'], ['http://.ha.test:8123'])
 
     def test_unlocked_ignores_the_list_but_validation_still_runs(self):
         policy = policy_for({'lock_navigation': False, 'allowed_origins': ['https://x.test']}, self.HA)

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Security, behavior change: with `lock_navigation` on, the browser policy no
+  longer allows subdomains of the Home Assistant host or of an
+  `allowed_origins` entry. Chromium's URL filter format treats a bare host
+  name as that host and every subdomain, so listing
+  `https://web.weatherwise.app` also allowed
+  `https://radar.web.weatherwise.app`. Host names are now written with a
+  leading dot, Chromium's syntax for that host only; IP addresses already
+  matched exactly. A card that loads a subdomain of a listed site now needs
+  that host listed too. The option format is unchanged.
 - Security: the control API and watchdog now drop from root to the `kiosk`
   user after reading the root-only options file, before opening a socket.
   A bug in the network-facing server can no longer act as root (in the

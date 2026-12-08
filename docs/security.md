@@ -139,8 +139,10 @@ are killed and reaped. Browser navigation validates HTTP/HTTPS URLs and honors
 allow_http and optional same-origin lockdown. Lockdown defaults on; failure
 to write browser policy aborts startup. The lockdown allowlist is the Home
 Assistant origin plus the exact origins in allowed_origins, which exist so
-dashboard cards can embed those sites in iframes. An origin listed there is
-allowed for the whole browser, not only for frames, so a link inside it can be
+dashboard cards can embed those sites in iframes. Host names are written so
+that they do not match their subdomains; docs/operations.md ("A card shows a
+gray blocked frame") gives Chromium's rule and the one remaining port limit.
+An origin listed there is allowed for the whole browser, not only for frames, so a link inside it can be
 opened full-screen; return_to_dashboard is the recovery. The control API's
 launch_url stays restricted to the Home Assistant origin and ignores the list. It is navigation control, not a network
 firewall or Home Assistant entity permission system. Use a non-admin kiosk user.
