@@ -178,5 +178,42 @@ class DisplayOffTests(DisplayApiTestCase):
                 self.assertEqual(result, {'success': outcome['success']})
 
 
+
+class BlankingWakeTests(DisplayApiTestCase):
+    """Commands that can blank the output wake an idle freeze watcher."""
+
+    def setUp(self):
+        super().setUp()
+        self.server.BLANKING['possible'] = False
+        self.server.BLANKING['wake'].clear()
+
+    def assert_woken(self, woken):
+        self.assertIs(self.server.BLANKING['possible'], woken)
+        self.assertIs(self.server.BLANKING['wake'].is_set(), woken)
+
+    async def test_positive_timeout_wakes_the_watcher(self):
+        await self.server.ROUTES['display_on']({'command': 'display_on', 'timeout': 300})
+        self.assert_woken(True)
+
+    async def test_display_on_without_a_positive_timeout_does_not(self):
+        for request in ({'command': 'display_on'}, {'command': 'display_on', 'timeout': 0}):
+            with self.subTest(request=request):
+                await self.server.ROUTES['display_on'](request)
+                self.assert_woken(False)
+
+    async def test_display_off_wakes_the_watcher(self):
+        await self.server.ROUTES['display_off']({'command': 'display_off'})
+        self.assert_woken(True)
+
+    async def test_nothing_wakes_without_an_output(self):
+        self.server.KIOSK_OUTPUT = ''
+        await self.server.ROUTES['display_on']({'command': 'display_on', 'timeout': 300})
+        await self.server.ROUTES['display_off']({'command': 'display_off'})
+        self.assert_woken(False)
+
+    async def test_wlr_randr_wakes_the_watcher(self):
+        await self.server.ROUTES['wlr_randr']({'command': 'wlr_randr', 'args': '--json'})
+        self.assert_woken(True)
+
 if __name__ == '__main__':
     unittest.main()

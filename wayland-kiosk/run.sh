@@ -404,6 +404,8 @@ wait_for_wayland_socket() {
 # It starts as root only to read the root-only options file (and an optional
 # TLS key), then drops to the kiosk user before serving; see rest_server.run.
 export KIOSK_OUTPUT="$ACTIVE_OUTPUT"
+# Lets the freeze watcher stop polling when nothing can blank the output.
+export KIOSK_SCREEN_TIMEOUT="$SCREEN_TIMEOUT"
 (
     wl_display=$(wait_for_wayland_socket) || {
         bashio::log.error "Wayland socket never appeared after 15s -- control API was NOT started."

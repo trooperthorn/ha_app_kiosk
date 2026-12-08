@@ -280,6 +280,90 @@ class ServiceUnitTests(unittest.TestCase):
             self.assertNotIn(name, directives)
 
 
+class FreezeWatcherIdleTests(unittest.IsolatedAsyncioTestCase):
+    def load(self, screen_timeout):
+        env = {'KIOSK_OUTPUT': 'HDMI-A-1'}
+        if screen_timeout is not None:
+            env['KIOSK_SCREEN_TIMEOUT'] = screen_timeout
+        with patch.dict(os.environ, env):
+            if screen_timeout is None:
+                os.environ.pop('KIOSK_SCREEN_TIMEOUT', None)
+            return load_server()
+
+    def test_static_blanking_from_environment(self):
+        self.assertFalse(self.load('0').BLANKING['possible'])
+        self.assertTrue(self.load('300').BLANKING['possible'])
+        # Unknown means keep polling, the old behavior.
+        self.assertTrue(self.load(None).BLANKING['possible'])
+        self.assertTrue(self.load('abc').BLANKING['possible'])
+
+    async def test_idles_after_one_poll_and_wakes_on_a_display_command(self):
+        from unittest.mock import AsyncMock
+        server = self.load('0')
+        polls = []
+
+        async def query():
+            polls.append(1)
+            return True
+
+        server.query_display_on = query
+        server.cdp_page_command = AsyncMock(return_value={'success': True})
+        server.DISPLAY_POLL_INTERVAL = 0
+        watcher = asyncio.create_task(server.display_freeze_watcher())
+        for _ in range(20):
+            await asyncio.sleep(0)
+        self.assertEqual(len(polls), 1, 'kept polling with nothing able to blank')
+        server.note_blanking_possible()
+        for _ in range(20):
+            await asyncio.sleep(0)
+        watcher.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await watcher
+        self.assertGreater(len(polls), 2, 'did not resume polling after wake')
+
+    async def test_keeps_polling_while_static_swayidle_can_blank(self):
+        server = self.load('300')
+        polls = []
+
+        async def query():
+            polls.append(1)
+            return True
+
+        server.query_display_on = query
+        server.DISPLAY_POLL_INTERVAL = 0
+        watcher = asyncio.create_task(server.display_freeze_watcher())
+        for _ in range(20):
+            await asyncio.sleep(0)
+        watcher.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await watcher
+        self.assertGreater(len(polls), 2)
+
+
+class ChromiumRssTests(unittest.TestCase):
+    def test_sums_only_chromium_processes_from_comm_and_statm(self):
+        from unittest.mock import mock_open
+        server = load_server()
+        files = {
+            '/proc/10/comm': b'chromium\n', '/proc/10/statm': b'5000 300 100 1 0 200 0\n',
+            '/proc/11/comm': b'chrome\n', '/proc/11/statm': b'5000 200 100 1 0 200 0\n',
+            '/proc/12/comm': b'python3\n', '/proc/12/statm': b'9999 9999 1 1 0 1 0\n',
+            '/proc/13/comm': b'chromium\n',  # exited between the two reads
+        }
+
+        def fake_open(path, mode='r', *args, **kwargs):
+            if path not in files:
+                raise FileNotFoundError(path)
+            return mock_open(read_data=files[path])()
+
+        with patch.object(server.os, 'listdir', return_value=['10', '11', '12', '13', 'self']), \
+                patch('builtins.open', side_effect=fake_open):
+            self.assertEqual(server.chromium_rss(), (500 * server.PAGE_SIZE, 2))
+        with patch.object(server.os, 'listdir', return_value=['12']), \
+                patch('builtins.open', side_effect=fake_open):
+            self.assertEqual(server.chromium_rss(), (None, 0))
+
+
 class ScriptGuardTests(unittest.TestCase):
     def test_server_drops_privileges_before_serving(self):
         source = (APP / 'rest_server.py').read_text(encoding='utf-8')
