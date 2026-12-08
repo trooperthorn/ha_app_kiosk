@@ -91,3 +91,26 @@ It keeps popups opaque and readable in both dark and light mode; see
 "Always-dark browser" in [wayland-kiosk/DOCS.md](wayland-kiosk/DOCS.md).
 [wayland-kiosk/README.md](wayland-kiosk/README.md) is the short introduction
 the app store shows for the app.
+
+## Credits
+
+The `display-kiosk` theme in `display-kiosk.yaml` is based on the
+`minimalist-desktop` theme from
+[UI-Lovelace-Minimalist](https://github.com/UI-Lovelace-Minimalist/UI)
+(MIT). The app builds [Cage](https://github.com/cage-kiosk/cage) 0.3.1
+(MIT) with this repository's patch,
+`wayland-kiosk/cage-map-unassigned-input.patch`. The control API was
+inspired by the REST server in
+[HAOS-kiosk](https://github.com/puterboy/HAOS-kiosk) by Jeff Kosowsky; it
+began as a Wayland port of that server and has since been rewritten, and
+its command names and several option names still follow HAOS-kiosk. See
+[NOTICE.md](NOTICE.md) for the full notices.
+
+## License
+
+This project is licensed under the Apache License 2.0. See
+[LICENSE](LICENSE) and [NOTICE.md](NOTICE.md). Copies of both are kept in
+`wayland-kiosk/`, the folder Supervisor builds the app from, and the built
+image carries them, with Cage's MIT notice, under
+`/usr/share/doc/ha_app_kiosk/`. Third-party material keeps its own
+licence, as NOTICE.md describes.
