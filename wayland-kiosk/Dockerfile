@@ -9,10 +9,14 @@ ENV PYTHONDONTWRITEBYTECODE=1
 
 ARG BUILD_VERSION
 ARG BUILD_ARCH
+# The OCI labels let image tools report where the image came from and its
+# licence; see NOTICE.md for third-party parts such as the patched Cage.
 LABEL \
     io.hass.version="${BUILD_VERSION}" \
     io.hass.type="app" \
-    io.hass.arch="${BUILD_ARCH}"
+    io.hass.arch="${BUILD_ARCH}" \
+    org.opencontainers.image.source="https://github.com/trooperthorn/ha_app_kiosk" \
+    org.opencontainers.image.licenses="Apache-2.0"
 
 # Pull current package-level security patches before installing anything;
 # see docs/security.md.
@@ -115,6 +119,10 @@ COPY launch-browser.sh /app/launch-browser.sh
 COPY rest_server.py /app/rest_server.py
 COPY resolve_timezone.py /app/resolve_timezone.py
 COPY security_config.py prepare_runtime.py browser_policy.py credential_login.py network_info.py crash_monitor.py /app/
+
+# The licence and notices travel with the image, including the MIT notice
+# for the patched Cage built above, because the image contains that binary.
+COPY LICENSE NOTICE.md LICENSE.cage /usr/share/doc/ha_app_kiosk/
 
 # Set execution permissions
 RUN chmod a+x /run.sh /app/launch-browser.sh

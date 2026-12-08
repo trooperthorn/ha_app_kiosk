@@ -1,3 +1,10 @@
+# Derived from the minimalist-desktop theme in UI-Lovelace-Minimalist
+# (https://github.com/UI-Lovelace-Minimalist/UI), file
+# custom_components/ui_lovelace_minimalist/lovelace/themefiles/minimalist-desktop/minimalist-desktop.yaml,
+# which is under the MIT License:
+# Copyright (c) 2019 - 2025  Joakim Sørensen @ludeeus
+# The full MIT notice is in licenses/LICENSE.ui-lovelace-minimalist. This file
+# was modified in this repository; see NOTICE.md.
 ---
 display-kiosk:
   # Global backgrounds & borders

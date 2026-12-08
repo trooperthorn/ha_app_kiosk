@@ -1,3 +1,11 @@
+# This patch modifies Cage v0.3.1 (https://github.com/cage-kiosk/cage), files
+# output.c, seat.c and seat.h. Cage is under the MIT License. Its LICENSE
+# file states "Copyright (c) 2018-2020 Jente Hidskes" and "Copyright (c) 2019
+# The Sway authors", and output.c's own header reads "Copyright (C) 2018-2021
+# Jente Hidskes". The full MIT notice is in LICENSE.cage beside this file.
+# The context lines below are Cage's code. The added lines were written in
+# this repository and make Cage map touch and pointer input that has no
+# output assigned to the output named in CAGE_TOUCH_OUTPUT; see NOTICE.md.
 diff --git a/output.c b/output.c
 --- a/output.c
 +++ b/output.c

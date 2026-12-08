@@ -124,7 +124,7 @@ What the installer changes on the system:
 |---|---|
 | Installs Cage, Chromium, seatd, Xwayland, `wlr-randr`, `wtype`, `swayidle`, Python 3 with aiohttp, and supporting tools from apt | The same components the container image carries |
 | Creates a system user `kiosk` with no login shell | Cage and Chromium run as this user, never as root |
-| Copies the app to `/opt/ha-kiosk` | Program files, root-owned |
+| Copies the app to `/opt/ha-kiosk` | Program files, root-owned, with `LICENSE` and `NOTICE.md` at the top of that folder |
 | Creates `/etc/ha-kiosk/options.json` (mode 0600, root) | Configuration; may hold a password and an API token |
 | Creates `/var/lib/ha-kiosk` | Browser profile and login session |
 | Installs and enables `ha-kiosk.service` | Starts the kiosk at boot and restarts it on failure |

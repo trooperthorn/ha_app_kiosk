@@ -95,6 +95,9 @@ request missing a required field raised a raw `KeyError` inside the
 handler, which surfaced to the caller as an opaque 500. The decorator now
 checks `required` fields and runs `validators` before the handler executes,
 returning a structured `{"success": false, "error": ...}` response instead.
+The decorator was rewritten in 2026-12 as `api_command(name, required=...,
+checks=...)` with the same behaviour; see "Control API dispatch and display
+commands rewritten" below.
 
 ## `wlr-randr --output *` is not valid
 
@@ -326,3 +329,63 @@ was left as a documented limit (docs/operations.md, "A card shows a gray
 blocked frame") rather than changed in the same fix. Writing the default port
 explicitly would close it; it has not been tested against a real default-port
 server in CI.
+
+## Control API dispatch and display commands rewritten (2026-12-07)
+
+The control API in `rest_server.py` began in August 2026 as a Wayland port
+of the REST server in HAOS-kiosk by Jeff Kosowsky, which is licensed under
+the GNU General Public License v2.0. Later work replaced most of it, but
+the request-check decorator and the `is_display_on`, `display_on` and
+`display_off` handlers still followed the ported code closely, including
+some docstrings, messages and return statements. GPL-2.0 code cannot be
+offered under the Apache License 2.0, which was chosen for this
+repository, so those four pieces were written again from
+their observable behaviour instead of being edited line by line.
+
+Before the rewrite, `tests/test_display_api.py` was added against the old
+code. It pins what a client can see: required and checked fields are
+refused before a handler runs, the response keys (`success`, `error`,
+`display_on`, `results`), and the exact `wlr-randr`, `killall` and
+`swayidle` commands each request runs, in order. The rewrite passes those
+tests unchanged. The decorator is now `api_command(name, required=...,
+checks=...)`; its unused `optional` argument was dropped because it never
+did anything. Error and log wording changed, which the tests allow on
+purpose: no client parses it, and keeping the old wording would have kept
+the copied text. The command names, the `timeout` field and the option
+names stay, because automations and configurations depend on them.
+
+Rejected: asking the HAOS-kiosk author for permission to use the old lines
+under Apache-2.0, because a rewrite of about forty lines is smaller than an
+open-ended wait, and licensing the whole repository under GPL-2.0, because
+the owner chose Apache-2.0 for this repository.
+
+## Licensed under Apache-2.0, with notices shipped beside the app (2026-12-07)
+
+Until this change the repository had no licence, so nobody else could
+legally reuse, modify or redistribute it, and the material it took from
+other projects was used without their notices. On 2026-12-07 the owner
+chose the Apache License 2.0, with trooperthorn as the copyright holder.
+That licence allows reuse and modification, asks that notices be kept and
+changes be marked, and includes an explicit patent grant. `LICENSE` is the
+standard, unmodified Apache 2.0 text.
+
+`NOTICE.md` lists every third-party source found when the history was
+checked: the UI-Lovelace-Minimalist theme behind `display-kiosk.yaml` (MIT)
+and Cage 0.3.1, which the image downloads, patches and builds (MIT). Their
+MIT notices are kept verbatim in `licenses/LICENSE.ui-lovelace-minimalist`
+and `wayland-kiosk/LICENSE.cage`, because the MIT licence requires the
+notice to travel with any copy, and each derived file says at the top where
+it came from. HAOS-kiosk is acknowledged as the inspiration for the control
+API only, because its GPL-2.0 code was rewritten first (see the entry
+above) and none remains.
+
+Copies of `LICENSE` and `NOTICE.md` are kept in `wayland-kiosk/` because
+that folder, not the repository root, is what Supervisor builds; the image
+copies them and `LICENSE.cage` to `/usr/share/doc/ha_app_kiosk/` because it
+contains the patched Cage binary; and `pi/install.sh` copies `LICENSE` and
+`NOTICE.md` to `/opt/ha-kiosk`. `tests/test_licensing.py` fails if a copy
+drifts from the root file or stops being installed. The app icon is not a
+third-party brand mark, so no trademark carve-out is needed.
+
+Not changed: releases and commits published before this change were made
+without a licence and are not relicensed by it.

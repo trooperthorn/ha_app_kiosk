@@ -116,29 +116,45 @@ except (TypeError, ValueError):
     RETURN_TO_DASHBOARD = 0
 
 # SERVER ROUTING
+# Control API commands by name. Each value is the handler wrapped by
+# api_command, which checks the request body before the handler sees it.
 ROUTES = {}
 
 
-def register_function(name, optional=None, required=None, validators=None):
-    """Registers a function into ROUTES, enforcing required fields and
-    per-field validators before the handler ever runs."""
-    required = required or []
-    validators = validators or {}
+def _refusal(data: Payload, required, checks) -> Optional[str]:
+    """Why a request body cannot go to its handler, or None when it can."""
+    absent = sorted(field for field in required if field not in data)
+    if absent:
+        return "Request is missing " + ", ".join(absent)
+    for field, check in checks.items():
+        if field in data and not check(data[field]):
+            return f"Request field {field} has a value this command does not accept"
+    return None
 
-    def decorator(func):
-        async def wrapper(data: Payload) -> Dict[str, Any]:
-            missing = [key for key in required if key not in data]
-            if missing:
-                return {"success": False, "error": f"Missing required field(s): {missing}"}
-            for key, validator in validators.items():
-                if key in data and not validator(data[key]):
-                    return {"success": False, "error": f"Invalid value for field: {key}"}
-            return await func(data)
 
-        ROUTES[name] = wrapper
-        return func
+def api_command(name, *, required=(), checks=None):
+    """Publish a coroutine as the control API command `name`.
 
-    return decorator
+    Every field listed in `required` must be in the request body, and a
+    field that has an entry in `checks` must pass it whenever it is sent.
+    A request that fails either test gets an error response and the
+    handler never runs, so handlers can trust their inputs instead of
+    turning a bad request into an exception and a 500. The coroutine is
+    returned unchanged so tests and other code can still call it directly.
+    """
+    field_checks = dict(checks or {})
+
+    def publish(handler):
+        async def guarded(data: Payload) -> Dict[str, Any]:
+            reason = _refusal(data, required, field_checks)
+            if reason is not None:
+                return {"success": False, "error": reason}
+            return await handler(data)
+
+        ROUTES[name] = guarded
+        return handler
+
+    return publish
 
 
 async def execute_command(cmd_list, timeout=SHORT_TIMEOUT, log_prefix="", print_stdout=True):
@@ -616,24 +632,24 @@ async def dashboard_return_watcher():
 
 # WAYLAND API ENDPOINTS
 
-@register_function("refresh_browser")
+@api_command("refresh_browser")
 async def handle_refresh_browser(data: Payload) -> Dict[str, Any]:
     """Reload the kiosk page through Chromium's DevTools protocol."""
     return await cdp_page_command("Page.reload", {"ignoreCache": False})
 
 
-@register_function("is_display_on")
+@api_command("is_display_on")
 async def handle_is_display_on(data: Payload) -> Dict[str, Any]:
-    """Return boolean whether monitor is currently on."""
-    is_on = await query_display_on()
-    if is_on is None:
-        return {"success": False, "error": "Failed to query display state"}
+    """Report the output's power state as wlr-randr sees it."""
+    state = await query_display_on()
+    if state is None:
+        return {"success": False, "error": "wlr-randr could not report the output state"}
+    logging.info("Control API: output %s is powered %s",
+                 KIOSK_OUTPUT or "(not set)", "on" if state else "off")
+    return {"success": True, "display_on": state}
 
-    logging.info("[is_display_on] Monitor is %s", "ON" if is_on else "OFF")
-    return {"success": True, "display_on": is_on}
 
-
-@register_function("screenshot")
+@api_command("screenshot")
 async def handle_screenshot(data: Payload) -> Dict[str, Any]:
     """Capture the current Chromium frame via CDP, base64-encoded PNG."""
     result = await cdp_page_command("Page.captureScreenshot", {"format": "png"})
@@ -668,57 +684,79 @@ def wlr_randr_arguments(value) -> Optional[list]:
     return args
 
 
-@register_function("display_on", optional=["timeout"],
-                   validators={"timeout": valid_blank_timeout})
+NO_OUTPUT_ERROR = "No output is selected (KIOSK_OUTPUT is empty), so there is nothing to switch."
+
+
+def _power_command(state: str) -> list:
+    """wlr-randr arguments that switch the kiosk output to `state` (on or off)."""
+    return ["wlr-randr", "--output", KIOSK_OUTPUT, f"--{state}"]
+
+
+def _blanking_plan(seconds: Optional[int]) -> tuple:
+    """Commands that apply display_on's timeout, as (awaited, detached).
+
+    No timeout leaves the running swayidle alone. Zero stops it, so the
+    screen no longer blanks. Any other value stops it and starts a new
+    swayidle that powers the output off after that many idle seconds and
+    back on at the next input. swayidle stays running, so it is started
+    detached instead of awaited.
+    """
+    if seconds is None:
+        return [], []
+    stop_idle = [["killall", "swayidle"]]
+    if seconds == 0:
+        return stop_idle, []
+    idle = [
+        "swayidle", "-w",
+        "timeout", str(seconds), shlex.join(_power_command("off")),
+        "resume", shlex.join(_power_command("on")),
+    ]
+    return stop_idle, [idle]
+
+
+@api_command("display_on", checks={"timeout": valid_blank_timeout})
 async def handle_display_on(data: Payload) -> Dict[str, Any]:
-    """Turn display on, optionally set swayidle blanking timeout."""
-    if not KIOSK_OUTPUT:
-        return {"success": False, "error": "KIOSK_OUTPUT is not set -- cannot target an output."}
-    blank_timeout = data.get("timeout")
-    cmds = [["wlr-randr", "--output", KIOSK_OUTPUT, "--on"]]
-    log_msg = ""
+    """Power the output on; with `timeout`, also reset idle blanking.
 
-    if blank_timeout is None:
-        pass
-    elif blank_timeout == 0:
-        cmds += [["killall", "swayidle"]]
-        log_msg = " Screen timeout disabled"
-    else:
+    Every step runs even when an earlier one fails, and each step's own
+    result is returned in order, so a caller can see which one failed.
+    """
+    if not KIOSK_OUTPUT:
+        return {"success": False, "error": NO_OUTPUT_ERROR}
+    seconds = data.get("timeout")
+    awaited, detached = _blanking_plan(seconds)
+    if detached:
+        # A positive timeout starts a swayidle that can blank the output.
         note_blanking_possible()
-        t = str(blank_timeout)
-        cmds += [
-            ["killall", "swayidle"],
-            ["swayidle", "-w", "timeout", t,
-             f"wlr-randr --output {KIOSK_OUTPUT} --off",
-             "resume", f"wlr-randr --output {KIOSK_OUTPUT} --on"]
-        ]
-        log_msg = f" Screen timeout: {blank_timeout}s"
-
-    results = []
-    for cmd in cmds:
-        if cmd[0] == "swayidle":
-            results.append(await start_background_command(cmd, log_prefix="display_on"))
-        else:
-            results.append(await execute_command(
-                cmd, timeout=SHORT_TIMEOUT, log_prefix="display_on"
-            ))
-    logging.info("[display_on]%s", log_msg)
-    return {"success": all(r["success"] for r in results), "results": results}
+    steps = []
+    for command in [_power_command("on"), *awaited]:
+        steps.append(await execute_command(command, timeout=SHORT_TIMEOUT, log_prefix="display_on"))
+    for command in detached:
+        steps.append(await start_background_command(command, log_prefix="display_on"))
+    failures = [step for step in steps if not step["success"]]
+    if seconds is None:
+        blanking = "idle blanking unchanged"
+    elif seconds == 0:
+        blanking = "idle blanking off"
+    else:
+        blanking = f"idle blanking after {seconds} s"
+    logging.info("Control API: output %s on, %s, %d of %d step(s) failed",
+                 KIOSK_OUTPUT, blanking, len(failures), len(steps))
+    return {"success": not failures, "results": steps}
 
 
-@register_function("display_off")
+@api_command("display_off")
 async def handle_display_off(data: Payload) -> Dict[str, Any]:
-    """Force display off immediately using Wayland."""
+    """Power the output off now, without changing idle blanking."""
     if not KIOSK_OUTPUT:
-        return {"success": False, "error": "KIOSK_OUTPUT is not set -- cannot target an output."}
+        return {"success": False, "error": NO_OUTPUT_ERROR}
     note_blanking_possible()
-    result = await execute_command(["wlr-randr", "--output", KIOSK_OUTPUT, "--off"],
-                                    timeout=SHORT_TIMEOUT, log_prefix="display_off")
-    return {"success": result["success"]}
+    outcome = await execute_command(_power_command("off"), timeout=SHORT_TIMEOUT, log_prefix="display_off")
+    return {"success": bool(outcome["success"])}
 
 
-@register_function("wlr_randr", required=["args"],
-                   validators={"args": lambda value: wlr_randr_arguments(value) is not None})
+@api_command("wlr_randr", required=("args",),
+             checks={"args": lambda value: wlr_randr_arguments(value) is not None})
 async def handle_wlr_randr(data: Payload) -> Dict[str, Any]:
     """Run wlr-randr with whitelisted flags only; see docs/security.md."""
     args_list = wlr_randr_arguments(data["args"])
@@ -728,7 +766,7 @@ async def handle_wlr_randr(data: Payload) -> Dict[str, Any]:
     return {"success": result["success"], "result": result}
 
 
-@register_function("launch_url", optional=["url"])
+@api_command("launch_url")
 async def handle_launch_url(data: Payload) -> Dict[str, Any]:
     """Redirect browser to given URL via Chrome DevTools Protocol."""
     if data.get("url"):
