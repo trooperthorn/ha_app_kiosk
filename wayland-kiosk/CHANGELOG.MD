@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Change: the control API's request checks and the `is_display_on`,
+  `display_on` and `display_off` commands were rewritten. The commands,
+  their fields, the response keys and the `wlr-randr`, `killall` and
+  `swayidle` commands they run are unchanged, and tests now pin them. The
+  wording of error messages and log lines is new, so an automation that
+  matched an old error string must match the new one (or check `success`
+  instead).
 - Security, behavior change: with `lock_navigation` on, the browser policy no
   longer allows subdomains of the Home Assistant host or of an
   `allowed_origins` entry. Chromium's URL filter format treats a bare host

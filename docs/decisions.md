@@ -95,6 +95,9 @@ request missing a required field raised a raw `KeyError` inside the
 handler, which surfaced to the caller as an opaque 500. The decorator now
 checks `required` fields and runs `validators` before the handler executes,
 returning a structured `{"success": false, "error": ...}` response instead.
+The decorator was rewritten in 2026-12 as `api_command(name, required=...,
+checks=...)` with the same behaviour; see "Control API dispatch and display
+commands rewritten" below.
 
 ## `wlr-randr --output *` is not valid
 
@@ -326,3 +329,32 @@ was left as a documented limit (docs/operations.md, "A card shows a gray
 blocked frame") rather than changed in the same fix. Writing the default port
 explicitly would close it; it has not been tested against a real default-port
 server in CI.
+
+## Control API dispatch and display commands rewritten (2026-12-07)
+
+The control API in `rest_server.py` began in August 2026 as a Wayland port
+of the REST server in HAOS-kiosk by Jeff Kosowsky, which is licensed under
+the GNU General Public License v2.0. Later work replaced most of it, but
+the request-check decorator and the `is_display_on`, `display_on` and
+`display_off` handlers still followed the ported code closely, including
+some docstrings, messages and return statements. GPL-2.0 code cannot be
+offered under the Apache License 2.0, which was chosen for this
+repository, so those four pieces were written again from
+their observable behaviour instead of being edited line by line.
+
+Before the rewrite, `tests/test_display_api.py` was added against the old
+code. It pins what a client can see: required and checked fields are
+refused before a handler runs, the response keys (`success`, `error`,
+`display_on`, `results`), and the exact `wlr-randr`, `killall` and
+`swayidle` commands each request runs, in order. The rewrite passes those
+tests unchanged. The decorator is now `api_command(name, required=...,
+checks=...)`; its unused `optional` argument was dropped because it never
+did anything. Error and log wording changed, which the tests allow on
+purpose: no client parses it, and keeping the old wording would have kept
+the copied text. The command names, the `timeout` field and the option
+names stay, because automations and configurations depend on them.
+
+Rejected: asking the HAOS-kiosk author for permission to use the old lines
+under Apache-2.0, because a rewrite of about forty lines is smaller than an
+open-ended wait, and licensing the whole repository under GPL-2.0, because
+the owner chose Apache-2.0 for this repository.
