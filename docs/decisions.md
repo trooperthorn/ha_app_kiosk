@@ -358,3 +358,34 @@ Rejected: asking the HAOS-kiosk author for permission to use the old lines
 under Apache-2.0, because a rewrite of about forty lines is smaller than an
 open-ended wait, and licensing the whole repository under GPL-2.0, because
 the owner chose Apache-2.0 for this repository.
+
+## Licensed under Apache-2.0, with notices shipped beside the app (2026-12-07)
+
+Until this change the repository had no licence, so nobody else could
+legally reuse, modify or redistribute it, and the material it took from
+other projects was used without their notices. On 2026-12-07 the owner
+chose the Apache License 2.0, with trooperthorn as the copyright holder.
+That licence allows reuse and modification, asks that notices be kept and
+changes be marked, and includes an explicit patent grant. `LICENSE` is the
+standard, unmodified Apache 2.0 text.
+
+`NOTICE.md` lists every third-party source found when the history was
+checked: the UI-Lovelace-Minimalist theme behind `display-kiosk.yaml` (MIT)
+and Cage 0.3.1, which the image downloads, patches and builds (MIT). Their
+MIT notices are kept verbatim in `licenses/LICENSE.ui-lovelace-minimalist`
+and `wayland-kiosk/LICENSE.cage`, because the MIT licence requires the
+notice to travel with any copy, and each derived file says at the top where
+it came from. HAOS-kiosk is acknowledged as the inspiration for the control
+API only, because its GPL-2.0 code was rewritten first (see the entry
+above) and none remains.
+
+Copies of `LICENSE` and `NOTICE.md` are kept in `wayland-kiosk/` because
+that folder, not the repository root, is what Supervisor builds; the image
+copies them and `LICENSE.cage` to `/usr/share/doc/ha_app_kiosk/` because it
+contains the patched Cage binary; and `pi/install.sh` copies `LICENSE` and
+`NOTICE.md` to `/opt/ha-kiosk`. `tests/test_licensing.py` fails if a copy
+drifts from the root file or stops being installed. The app icon is not a
+third-party brand mark, so no trademark carve-out is needed.
+
+Not changed: releases and commits published before this change were made
+without a licence and are not relicensed by it.

@@ -96,6 +96,8 @@ run install -d -m 0755 "$PREFIX" "$PREFIX/app" "$PREFIX/bin" "$STATE_DIR" "${POL
 run install -d -m 0700 "$CONF_DIR"
 run install -m 0755 "$APP_SRC/run.sh" "$APP_SRC/launch-browser.sh" "$PREFIX/app/"
 run install -m 0644 "$APP_SRC"/*.py "$PREFIX/app/"
+# The licence and notices go with the installed program files.
+run install -m 0644 "$APP_SRC/LICENSE" "$APP_SRC/NOTICE.md" "$PREFIX/"
 run install -m 0755 "$HERE/bashio" "$PREFIX/bin/bashio"
 run install -m 0644 "$HERE/ha-kiosk.service" "$UNIT"
 

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Licence: the project is now licensed under the Apache License 2.0
+  (`LICENSE`), with third-party notices for the UI-Lovelace-Minimalist
+  theme and the patched Cage in `NOTICE.md`. Both files are kept in the app
+  folder, copied into the image under `/usr/share/doc/ha_app_kiosk/`, and
+  installed to `/opt/ha-kiosk` by the Raspberry Pi installer. Before this,
+  the repository had no licence.
 - Change: the control API's request checks and the `is_display_on`,
   `display_on` and `display_off` commands were rewritten. The commands,
   their fields, the response keys and the `wlr-randr`, `killall` and
