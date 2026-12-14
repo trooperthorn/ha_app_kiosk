@@ -55,7 +55,7 @@ def prepare():
     options = validate_options(load_options())
     OPTIONS_FILE.chmod(0o600)
     user = pwd.getpwnam('kiosk')
-    for path in (HOME, PROFILE, Path('/tmp/xdg')):
+    for path in (HOME, PROFILE, Path('/tmp/xdg')):  # nosec B108  # /tmp is private (container, or PrivateTmp on the Pi); own_directory opens it with O_NOFOLLOW
         path.mkdir(parents=True, exist_ok=True)
         own_directory(path, user.pw_uid, user.pw_gid)
     for base in (HOME, PROFILE):
